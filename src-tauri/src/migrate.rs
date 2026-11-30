@@ -7,9 +7,10 @@
 //!    next to the target — an interrupted run resumes from the journal, but trusts an entry only
 //!    if both the source and the copy still hash to the recorded value
 //! 3. optionally re-read every copied file once more
-//! 4. rename the source to `<name>.strandline-old` and check no file in it changed (or appeared)
-//!    since it was copied (renamed back if one did), create a directory junction at the old path
-//!    pointing to the new folder, and check the data is reachable through it (rolled back if not)
+//! 4. rename the source to `<name>.strandline-old`, re-hash every file in it while it is locked
+//!    against writers and compare with the copy (nothing added, nothing missing), create a
+//!    directory junction at the old path pointing to the new folder, check the data is reachable
+//!    through it, and check sizes and times once more — any failure puts the original back
 //! 5. move the backup to the Recycle Bin; if the bin cannot hold it, keep it and say where
 //!
 //! The source is never deleted before the copy is verified, and nothing is ever deleted
@@ -127,7 +128,23 @@ fn make_sparse(f: &File) {
 fn make_sparse(_: &File) {}
 
 fn hash_file(p: &Path) -> std::io::Result<[u8; 32]> {
-    let mut f = File::open(p)?;
+    hash_open(File::open(p)?)
+}
+
+/// Hash a file while no one else may write to it: opening fails if another program already has
+/// it open for writing, and no one can open it for writing until the hash is done.
+fn hash_file_locked(p: &Path) -> std::io::Result<[u8; 32]> {
+    let mut o = File::options();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    hash_open(o.open(p)?)
+}
+
+fn hash_open(mut f: File) -> std::io::Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -159,19 +176,44 @@ fn still_copied(src: &Path, out: &Path, want: &str) -> Option<Stamp> {
     (same && stamp(src).ok()? == before).then_some(before)
 }
 
-/// Before the switch: every file under `root` must be one that was copied, unchanged since.
+/// At the switch, every file under `root` (the renamed source) must hold exactly the bytes that
+/// were copied: read each one again while it is locked against writers and compare hashes.
+/// Nothing new may have appeared and nothing may be missing.
+fn same_as_copy(root: &Path, copied: &BTreeMap<String, Stamp>, hashes: &BTreeMap<String, (u64, String)>, cancel: &AtomicBool, mut on_file: impl FnMut(usize)) -> Result<(), String> {
+    let mut seen = 0;
+    for e in jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten().filter(|e| e.file_type.is_file()) {
+        if cancel.load(Ordering::Relaxed) { return Err("已停止，原文件夹没动，新位置的副本保留".into()); }
+        let p = e.path();
+        let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().to_string();
+        let changed = || format!("{rel} 在复制之后有改动（或是新加的），原文件夹没动，重试会复制最新的内容");
+        let (Some(st), Some((_, want))) = (copied.get(&rel), hashes.get(&rel)) else { return Err(changed()) };
+        let got = hash_file_locked(&p).map_err(|e| match e.raw_os_error() {
+            Some(32) => format!("有程序正在写入 {rel}，暂时不能切换，原文件夹没动"),
+            _ => format!("核对 {rel} 失败：{e}，原文件夹没动"),
+        })?;
+        if hex(&got) != *want || stamp(&p).ok().as_ref() != Some(st) { return Err(changed()); }
+        seen += 1;
+        on_file(seen);
+    }
+    if seen != copied.len() {
+        return Err("原文件夹里有文件在复制之后被删掉或改名了，原文件夹没动，请检查后重试".into());
+    }
+    Ok(())
+}
+
+/// The last look before the backup goes to the Recycle Bin: nothing changed since `same_as_copy`.
 fn unchanged_since_copy(root: &Path, copied: &BTreeMap<String, Stamp>) -> Result<(), String> {
     let mut seen = 0;
     for e in jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).into_iter().flatten().filter(|e| e.file_type.is_file()) {
         let p = e.path();
         let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().to_string();
         if copied.get(&rel).is_none_or(|s| stamp(&p).ok().as_ref() != Some(s)) {
-            return Err(format!("{rel} 在复制之后有改动（或是新加的），原文件夹没动，重试会复制最新的内容"));
+            return Err(format!("{rel} 在切换时有改动，已把原文件夹放回原处，重试会复制最新的内容"));
         }
         seen += 1;
     }
     if seen != copied.len() {
-        return Err("原文件夹里有文件在复制之后被删掉或改名了，原文件夹没动，请检查后重试".into());
+        return Err("切换时原文件夹里有文件被删掉或改名了，已把原文件夹放回原处，请检查后重试".into());
     }
     Ok(())
 }
@@ -398,11 +440,21 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    // checked after the rename, so a change made while the switch was paused is caught too
-    if let Err(e) = unchanged_since_copy(&backup, &copied) {
+    // checked after the rename, so a change made while the switch was paused is caught too, and
+    // nothing can open the old path for writing any more
+    let n_files = copied.len().max(1);
+    let checked = same_as_copy(&backup, &copied, &journal.done, &ctl.cancel, |i| {
+        if i % 16 == 0 { emit(Event::Progress(96.0 + 2.0 * i as f64 / n_files as f64)); }
+    });
+    if let Err(e) = checked {
         rename_retry(&backup, src).map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
         return Err(e);
     }
+    // undo the switch: drop the junction (if any) and give the original its name back
+    let put_back = || {
+        if job.link { let _ = junction::delete(src).or_else(|_| fs::remove_dir(src)); }
+        fs::rename(&backup, src)
+    };
     if job.link {
         let linked = junction::create(dst, src).map_err(|e| e.to_string()).and_then(|_| {
             // prove the data is reachable through the old path
@@ -413,12 +465,16 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             }
         });
         if let Err(e) = linked {
-            let _ = junction::delete(src).or_else(|_| fs::remove_dir(src));
-            fs::rename(&backup, src).map_err(|e2| format!("建立联接失败（{e}），而且没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+            put_back().map_err(|e2| format!("建立联接失败（{e}），而且没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
             return Err(format!("建立目录联接失败，已恢复原样：{e}"));
         }
     }
     emit(Event::Progress(98.0));
+    // a writer that slipped in after the content check would have moved the size or the time
+    if let Err(e) = unchanged_since_copy(&backup, &copied) {
+        put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+        return Err(e);
+    }
     let _ = fs::remove_file(&jpath);
 
     // backup → Recycle Bin (kept on disk if the bin cannot hold it)
@@ -636,6 +692,62 @@ mod tests {
         let now = tree_hashes(&j.src);
         run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
         assert_eq!(tree_hashes(&j.dst), now);
+    }
+
+    #[test]
+    fn a_source_rewritten_after_its_copy_with_the_same_length_and_time_is_caught() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let victim = real(&j, 4);
+        let mut changed = None;
+        // a fresh run has copied everything (90%); the file then gets new bytes but keeps its
+        // length and modification time, so only its content tells it apart
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(90.0) && changed.is_none() {
+                rewrite_same_len(&victim, true);
+                changed = Some(fs::read(&victim).unwrap());
+            }
+        }).unwrap_err();
+        assert!(err.contains("改动"), "{err}");
+        assert!(j.src.is_dir() && !is_reparse(&j.src), "source folder stays where it was");
+        assert_eq!(fs::read(&victim).unwrap(), changed.unwrap(), "the new content is kept in the source");
+
+        let now = tree_hashes(&j.src);
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.dst), now, "the retry copied the new content");
+        assert_eq!(tree_hashes(&j.src), now);
+    }
+
+    #[test]
+    fn a_source_changed_after_the_content_check_is_put_back() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let before = tree_hashes(&j.src);
+        let backup = j.src.with_file_name("models.strandline-old");
+        let mut changed = None;
+        // the junction is in place (98%) but the backup has not gone to the Recycle Bin yet
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(98.0) && changed.is_none() {
+                let p = backup.join("blobs").join("real5");
+                rewrite_same_len(&p, false);
+                changed = Some(fs::read(&p).unwrap());
+            }
+        }).unwrap_err();
+        assert!(err.contains("改动"), "{err}");
+        assert!(j.src.is_dir() && !is_reparse(&j.src) && !backup.exists(), "the original is back in place");
+        assert_eq!(fs::read(real(&j, 5)).unwrap(), changed.unwrap());
+        assert_ne!(tree_hashes(&j.src), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_check_refuses_a_file_someone_is_writing() {
+        let (_d, r, _app) = setup();
+        let p = real(&job(&r), 0);
+        let writer = File::options().write(true).open(&p).unwrap();
+        assert_eq!(hash_file_locked(&p).unwrap_err().raw_os_error(), Some(32));
+        drop(writer);
+        assert_eq!(hash_file_locked(&p).unwrap(), hash_file(&p).unwrap());
     }
 
     #[test]
