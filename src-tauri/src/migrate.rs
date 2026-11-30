@@ -11,7 +11,9 @@
 //!    against writers and compare with the copy (nothing added, nothing missing), create a
 //!    directory junction at the old path pointing to the new folder, and check the data is
 //!    reachable through it
-//! 5. move the backup to the Recycle Bin; if the bin cannot hold it, keep it and say where. Then
+//! 5. move the backup to the Recycle Bin. If the bin refuses it (too large, set to delete at once,
+//!    protected, a file in use), stop and put the original back: a folder left on disk can still
+//!    be written through its path after any check, so it cannot be shown to match the copy. Then
 //!    re-hash it once more where it now lies: Windows cannot move a folder while any file in it is
 //!    open, so a file that reached the bin can no longer be written by path or by an old handle,
 //!    and anything written through the backup path after step 4 shows up here
@@ -68,7 +70,9 @@ pub enum Event {
 #[derive(Debug, PartialEq)]
 pub struct Finish {
     pub bytes: u64,
-    /// backup kept on disk because the Recycle Bin could not take it
+    /// Always `None` now: a migration whose backup the Recycle Bin refuses puts the original back
+    /// and fails instead of keeping the backup on disk. The field stays so existing callers and
+    /// the result's shape keep working.
     pub kept_backup: Option<PathBuf>,
     /// backup path that went to the Recycle Bin (for undo)
     pub recycled_backup: Option<PathBuf>,
@@ -474,16 +478,20 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     }
     emit(Event::Progress(98.0));
 
-    // backup → Recycle Bin (kept on disk if the bin cannot hold it), then the last content check
-    // where it now lies: something may have written through the backup path since the check above
-    let in_bin = !recycle::recycle(std::slice::from_ref(&backup), target, app_data).recycled.is_empty();
+    // backup → Recycle Bin, then the last content check where it now lies: something may have
+    // written through the backup path since the check above
+    let o = recycle::recycle(std::slice::from_ref(&backup), target, app_data);
+    if o.recycled.is_empty() {
+        let why = o.skipped.first().map(|s| s.reason.clone()).unwrap_or_default();
+        put_back().map_err(|e2| format!("旧文件夹没能移进回收站（{why}），迁移已停止，但没能把它改回原名（{e2}）。原数据在 {}", backup.display()))?;
+        return Err(format!("旧文件夹没能移进回收站（{why}），无法确认切换期间没有程序改过它，迁移已停止，原文件夹已放回 {}。新位置的副本保留，处理好之后重试会接着迁移", src.display()));
+    }
     emit(Event::Progress(98.5));
-    let resting = if in_bin { recycle::in_bin(&backup) } else { Ok(backup.clone()) };
-    let last = resting.and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
+    let last = recycle::in_bin(&backup).and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
         if i % 16 == 0 { emit(Event::Progress(98.5 + 1.4 * i as f64 / n_files as f64)); }
     }));
     if let Err(e) = last {
-        if in_bin && let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
+        if let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
             .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
             // leave the old path empty rather than pointing at a copy that is not the latest
             if job.link {
@@ -496,9 +504,8 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
         return Err(e);
     }
     let _ = fs::remove_file(&jpath);
-    let (kept, recycled) = if in_bin { (None, Some(backup)) } else { (Some(backup), None) };
     emit(Event::Progress(100.0));
-    Ok(Finish { bytes: done_bytes, kept_backup: kept, recycled_backup: recycled, linked: job.link })
+    Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link })
 }
 
 /// Rename, retrying for a few seconds: antivirus and the search indexer briefly hold files that
@@ -774,6 +781,41 @@ mod tests {
             assert_eq!(tree_hashes(&j.src), seen, "{name}: nothing written through the backup is lost");
             assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
         }
+    }
+
+    #[test]
+    fn a_backup_the_bin_will_not_take_is_put_back_not_reported_done() {
+        type Meddle = fn(&Path);
+        let cases: [(&str, Option<Meddle>); 4] = [
+            ("untouched", None),
+            ("same size and time", Some(|b| rewrite_same_len(&b.join("blobs").join("real5"), true))),
+            ("file added", Some(|b| fs::write(b.join("blobs").join("added"), b"new").unwrap())),
+            ("file removed", Some(|b| fs::remove_file(b.join("blobs").join("real5")).unwrap())),
+        ];
+        let mut reported_done = Vec::new();
+        for (name, mut meddle) in cases {
+            let (_d, r, _app) = setup();
+            let j = job(&r);
+            // 16 files, so a check of the folder reports progress once, right after its last file
+            for n in 0..8u8 { fs::write(j.src.join(format!("extra{n}")), [n]).unwrap(); }
+            let backup = j.src.with_file_name("models.strandline-old");
+            let mut seen = tree_hashes(&j.src);
+            // the backup counts as app data, so the Recycle Bin refuses it (as it refuses a folder
+            // over its size limit) and it would stay on disk, where anything after a last look at
+            // it could still write to it through its path
+            let res = run(&j, &r, &backup, &Control::default(), &no_probes(), |e| {
+                if let Event::Progress(p) = e && p > 98.5 && let Some(m) = meddle.take() {
+                    m(&backup);
+                    seen = tree_hashes(&backup);
+                }
+            });
+            let Err(err) = res else { reported_done.push(name); continue };
+            assert!(err.contains("回收站") && err.contains(&j.src.display().to_string()), "{name}: {err}");
+            assert!(j.src.is_dir() && !is_reparse(&j.src) && !backup.exists(), "{name}: the original is back at its path");
+            assert_eq!(tree_hashes(&j.src), seen, "{name}");
+            assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
+        }
+        assert!(reported_done.is_empty(), "reported as done: {reported_done:?}");
     }
 
     #[test]
