@@ -354,6 +354,20 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     let mut last_check = Instant::now();
     let save = |j: &Journal| { let _ = fs::write(&jpath, serde_json::to_vec(j).unwrap_or_default()); };
 
+    // a file an earlier run copied but that is no longer in the source (removed, or renamed) must
+    // not reach the new folder: the junction would bring it back. Its copy goes to the Recycle Bin
+    let current: std::collections::BTreeSet<String> = files.iter()
+        .filter_map(|f| f.strip_prefix(src).ok()).map(|p| p.to_string_lossy().to_string()).collect();
+    let gone: Vec<String> = journal.done.keys().filter(|rel| !current.contains(*rel)).cloned().collect();
+    if !gone.is_empty() {
+        let copies: Vec<PathBuf> = gone.iter().map(|rel| dst.join(rel)).collect();
+        if let Some(s) = recycle::recycle(&copies, target, app_data).skipped.first() {
+            return Err(format!("{} 已经不在原文件夹里，但新位置还有它之前的副本，没能移进回收站（{}）。原文件夹没动", s.name, s.reason));
+        }
+        for rel in gone { journal.done.remove(&rel); }
+        save(&journal);
+    }
+
     // empty folders too
     for e in jwalk::WalkDir::new(src).follow_links(false).skip_hidden(false).into_iter().flatten().filter(|e| e.file_type.is_dir()) {
         let rel = e.path().strip_prefix(src).map(|p| p.to_path_buf()).unwrap_or_default();
@@ -760,6 +774,20 @@ mod tests {
             assert_eq!(tree_hashes(&j.src), seen, "{name}: nothing written through the backup is lost");
             assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
         }
+    }
+
+    #[test]
+    fn a_retry_after_a_rollback_keeps_a_removed_file_removed() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let gone = Path::new("blobs").join("real5");
+        let (res, seen, _) = meddle_after_the_check(&j, &r, &app, |b| fs::remove_file(b.join(&gone)).unwrap());
+        res.unwrap_err();
+        assert!(!j.src.join(&gone).exists() && j.dst.join(&gone).exists(), "rolled back; the earlier copy is still there");
+
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.src), seen, "the old path shows the source as it is now");
+        assert_eq!(tree_hashes(&j.dst), seen, "the copy of the removed file is gone too");
     }
 
     #[test]
