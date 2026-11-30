@@ -9,9 +9,15 @@
 //! 3. optionally re-read every copied file once more
 //! 4. rename the source to `<name>.strandline-old`, re-hash every file in it while it is locked
 //!    against writers and compare with the copy (nothing added, nothing missing), create a
-//!    directory junction at the old path pointing to the new folder, check the data is reachable
-//!    through it, and check sizes and times once more — any failure puts the original back
-//! 5. move the backup to the Recycle Bin; if the bin cannot hold it, keep it and say where
+//!    directory junction at the old path pointing to the new folder, and check the data is
+//!    reachable through it
+//! 5. move the backup to the Recycle Bin; if the bin cannot hold it, keep it and say where. Then
+//!    re-hash it once more where it now lies: Windows cannot move a folder while any file in it is
+//!    open, so a file that reached the bin can no longer be written by path or by an old handle,
+//!    and anything written through the backup path after step 4 shows up here
+//!
+//! A failed check in step 4 or 5 puts the original back (out of the bin, junction removed, old
+//! name restored). If that fails too, the error says exactly where the original is.
 //!
 //! The source is never deleted before the copy is verified, and nothing is ever deleted
 //! permanently: at worst a complete, verified copy exists in both places.
@@ -197,23 +203,6 @@ fn same_as_copy(root: &Path, copied: &BTreeMap<String, Stamp>, hashes: &BTreeMap
     }
     if seen != copied.len() {
         return Err("原文件夹里有文件在复制之后被删掉或改名了，原文件夹没动，请检查后重试".into());
-    }
-    Ok(())
-}
-
-/// The last look before the backup goes to the Recycle Bin: nothing changed since `same_as_copy`.
-fn unchanged_since_copy(root: &Path, copied: &BTreeMap<String, Stamp>) -> Result<(), String> {
-    let mut seen = 0;
-    for e in jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).into_iter().flatten().filter(|e| e.file_type.is_file()) {
-        let p = e.path();
-        let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        if copied.get(&rel).is_none_or(|s| stamp(&p).ok().as_ref() != Some(s)) {
-            return Err(format!("{rel} 在切换时有改动，已把原文件夹放回原处，重试会复制最新的内容"));
-        }
-        seen += 1;
-    }
-    if seen != copied.len() {
-        return Err("切换时原文件夹里有文件被删掉或改名了，已把原文件夹放回原处，请检查后重试".into());
     }
     Ok(())
 }
@@ -444,7 +433,7 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     // nothing can open the old path for writing any more
     let n_files = copied.len().max(1);
     let checked = same_as_copy(&backup, &copied, &journal.done, &ctl.cancel, |i| {
-        if i % 16 == 0 { emit(Event::Progress(96.0 + 2.0 * i as f64 / n_files as f64)); }
+        if i % 16 == 0 { emit(Event::Progress(96.0 + 1.9 * i as f64 / n_files as f64)); }
     });
     if let Err(e) = checked {
         rename_retry(&backup, src).map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
@@ -470,16 +459,30 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
         }
     }
     emit(Event::Progress(98.0));
-    // a writer that slipped in after the content check would have moved the size or the time
-    if let Err(e) = unchanged_since_copy(&backup, &copied) {
+
+    // backup → Recycle Bin (kept on disk if the bin cannot hold it), then the last content check
+    // where it now lies: something may have written through the backup path since the check above
+    let in_bin = !recycle::recycle(std::slice::from_ref(&backup), target, app_data).recycled.is_empty();
+    emit(Event::Progress(98.5));
+    let resting = if in_bin { recycle::in_bin(&backup) } else { Ok(backup.clone()) };
+    let last = resting.and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
+        if i % 16 == 0 { emit(Event::Progress(98.5 + 1.4 * i as f64 / n_files as f64)); }
+    }));
+    if let Err(e) = last {
+        if in_bin && let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
+            .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
+            // leave the old path empty rather than pointing at a copy that is not the latest
+            if job.link {
+                let _ = junction::delete(src);
+                let _ = fs::remove_dir(src);
+            }
+            return Err(format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display()));
+        }
         put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
         return Err(e);
     }
     let _ = fs::remove_file(&jpath);
-
-    // backup → Recycle Bin (kept on disk if the bin cannot hold it)
-    let o = recycle::recycle(std::slice::from_ref(&backup), target, app_data);
-    let (kept, recycled) = if o.recycled.is_empty() { (Some(backup), None) } else { (None, Some(backup)) };
+    let (kept, recycled) = if in_bin { (None, Some(backup)) } else { (Some(backup), None) };
     emit(Event::Progress(100.0));
     Ok(Finish { bytes: done_bytes, kept_backup: kept, recycled_backup: recycled, linked: job.link })
 }
@@ -718,25 +721,85 @@ mod tests {
         assert_eq!(tree_hashes(&j.src), now);
     }
 
+    /// Run a migration and, at the sync point after the switch's content check (98%: junction in
+    /// place, backup not yet in the Recycle Bin), let `meddle` act on the backup folder by its path.
+    /// Returns the result and what the backup held right after `meddle`.
+    fn meddle_after_the_check<T>(j: &Job, r: &Roots, app: &Path, meddle: impl FnOnce(&Path) -> T) -> (Result<Finish, String>, BTreeMap<String, String>, Option<T>) {
+        let backup = j.src.with_file_name("models.strandline-old");
+        let mut meddle = Some(meddle);
+        let (mut seen, mut kept) = (BTreeMap::new(), None);
+        let res = run(j, r, app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(98.0) && let Some(m) = meddle.take() {
+                kept = Some(m(&backup));
+                seen = tree_hashes(&backup);
+            }
+        });
+        (res, seen, kept)
+    }
+
     #[test]
-    fn a_source_changed_after_the_content_check_is_put_back() {
+    fn a_change_through_the_backup_after_the_check_puts_the_original_back() {
+        type Meddle = fn(&Path);
+        let cases: [(&str, Meddle); 4] = [
+            // same length, same modification time: only the content tells it apart
+            ("same size and time", |b| rewrite_same_len(&b.join("blobs").join("real5"), true)),
+            ("new time", |b| rewrite_same_len(&b.join("blobs").join("real5"), false)),
+            ("file added", |b| fs::write(b.join("blobs").join("added"), b"new").unwrap()),
+            ("file removed", |b| fs::remove_file(b.join("blobs").join("real5")).unwrap()),
+        ];
+        for (name, meddle) in cases {
+            let (_d, r, app) = setup();
+            let j = job(&r);
+            let before = tree_hashes(&j.src);
+            let (res, seen, _) = meddle_after_the_check(&j, &r, &app, meddle);
+            let err = res.expect_err(name);
+            assert!(err.contains("改动") || err.contains("删掉"), "{name}: {err}");
+            assert!(j.src.is_dir() && !is_reparse(&j.src), "{name}: the original folder is back at its path");
+            assert!(!j.src.with_file_name("models.strandline-old").exists(), "{name}");
+            assert_ne!(seen, before, "{name}: the meddling took effect");
+            assert_eq!(tree_hashes(&j.src), seen, "{name}: nothing written through the backup is lost");
+            assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
+        }
+    }
+
+    #[test]
+    fn a_failed_put_back_says_where_the_original_is() {
         let (_d, r, app) = setup();
         let j = job(&r);
-        let before = tree_hashes(&j.src);
+        // after the check, a program rewrites a file through the backup path and keeps it open:
+        // the Recycle Bin cannot take the folder, and it cannot be renamed back either
+        let (res, seen, writer) = meddle_after_the_check(&j, &r, &app, |b| {
+            let p = b.join("blobs").join("real5");
+            rewrite_same_len(&p, true);
+            File::open(&p).unwrap()
+        });
+        let err = res.unwrap_err();
+        drop(writer);
         let backup = j.src.with_file_name("models.strandline-old");
-        let mut changed = None;
-        // the junction is in place (98%) but the backup has not gone to the Recycle Bin yet
+        assert!(err.contains(&backup.display().to_string()), "{err}");
+        assert_eq!(tree_hashes(&backup), seen, "the original, with the late write, is intact at the reported path");
+    }
+
+    #[test]
+    fn a_failed_restore_from_the_bin_says_where_the_original_is() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let backup = j.src.with_file_name("models.strandline-old");
+        let mut seen = None;
         let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
-            if e == Event::Progress(98.0) && changed.is_none() {
-                let p = backup.join("blobs").join("real5");
-                rewrite_same_len(&p, false);
-                changed = Some(fs::read(&p).unwrap());
+            if e == Event::Progress(98.0) {
+                rewrite_same_len(&backup.join("blobs").join("real5"), true);
+                seen = Some(tree_hashes(&backup));
             }
+            // the backup is in the Recycle Bin now; something takes its old name, so it cannot come back
+            if e == Event::Progress(98.5) { fs::create_dir(&backup).unwrap(); }
         }).unwrap_err();
-        assert!(err.contains("改动"), "{err}");
-        assert!(j.src.is_dir() && !is_reparse(&j.src) && !backup.exists(), "the original is back in place");
-        assert_eq!(fs::read(real(&j, 5)).unwrap(), changed.unwrap());
-        assert_ne!(tree_hashes(&j.src), before);
+        assert!(err.contains("回收站") && err.contains(&backup.display().to_string()), "{err}");
+        assert!(!is_reparse(&j.src) && !j.src.exists(), "the junction to the stale copy is gone");
+        let bin = recycle::in_bin(&backup).unwrap();
+        assert_eq!(tree_hashes(&bin), seen.unwrap(), "the original, with the late write, is intact in the bin");
+        fs::remove_dir(&backup).unwrap();
+        assert!(recycle::restore(std::slice::from_ref(&backup)).unwrap().is_empty());
     }
 
     #[cfg(windows)]
