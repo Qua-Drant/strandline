@@ -1,9 +1,10 @@
 //! Verified folder migration with resume.
 //!
 //! 1. guard both ends, refuse links, check the target volume has room
-//! 2. copy file by file in chunks; hash the source while reading (BLAKE3), write to `name.part`,
-//!    fsync, read the copy back and compare hashes, then rename into place and record the file in
-//!    a journal next to the target — an interrupted run resumes from the journal
+//! 2. copy file by file in chunks; hash the source while reading (BLAKE3), write to a temporary
+//!    file of its own (`name.part`, or `name.2.part`… if that name is taken — never an existing
+//!    file), fsync, read the copy back and compare hashes, then rename into place and record the
+//!    file in a journal next to the target — an interrupted run resumes from the journal
 //! 3. optionally re-read every copied file once more
 //! 4. rename the source to `<name>.strandline-old`, create a directory junction at the old path
 //!    pointing to the new folder, and check the data is reachable through it (rolled back if not)
@@ -18,8 +19,8 @@ use crate::recycle;
 use crate::sandbox::Roots;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -135,48 +136,97 @@ fn hash_file(p: &Path) -> std::io::Result<[u8; 32]> {
     Ok(*h.finalize().as_bytes())
 }
 
+/// A temporary file this copy created itself. Until `place` renames it into position, dropping it
+/// deletes it — and only it: `create_new` made the file, so the path never names someone else's file.
+struct OwnTemp {
+    path: PathBuf,
+    file: Option<File>,
+    placed: bool,
+}
+
+impl OwnTemp {
+    /// Create `<name>.part` next to `dst`, or `<name>.2.part`, `<name>.3.part`… when the name is
+    /// taken (a browser's unfinished download, a leftover from an interrupted run). An existing file
+    /// is never opened, truncated or reused.
+    fn create(dst: &Path) -> Result<OwnTemp, String> {
+        let name = dst.file_name().unwrap().to_string_lossy();
+        for n in 1..=1000 {
+            let path = dst.with_file_name(if n == 1 { format!("{name}.part") } else { format!("{name}.{n}.part") });
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => return Ok(OwnTemp { path, file: Some(f), placed: false }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("写不了 {}：{e}", path.display())),
+            }
+        }
+        Err(format!("{} 旁边的临时文件名都被占用了", dst.display()))
+    }
+
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("temp file is open until closed")
+    }
+
+    /// Close the handle (Windows cannot rename or delete a file that is still open).
+    fn close(&mut self) {
+        self.file = None;
+    }
+
+    fn place(mut self, dst: &Path) -> std::io::Result<()> {
+        self.close();
+        fs::rename(&self.path, dst)?;
+        self.placed = true;
+        Ok(())
+    }
+}
+
+impl Drop for OwnTemp {
+    fn drop(&mut self) {
+        self.close();
+        if !self.placed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Copy one file and prove the copy: hash while reading the source, fsync, re-read the copy.
+/// The copy goes to a temporary file of its own, removed on every failure.
 fn copy_verified(src: &Path, dst: &Path, cancel: &AtomicBool, mut on_bytes: impl FnMut(u64)) -> Result<String, String> {
     if crate::winfs::is_cloud(src) {
         return Err(format!("{} 只在云端，没有复制（避免触发下载）", src.display()));
     }
-    let part = dst.with_file_name(format!("{}.part", dst.file_name().unwrap().to_string_lossy()));
     let mut r = File::open(src).map_err(|e| format!("读不了 {}：{e}", src.display()))?;
     let len = r.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut w = File::create(&part).map_err(|e| format!("写不了 {}：{e}", part.display()))?;
+    let mut part = OwnTemp::create(dst)?;
     let sparse = is_sparse(src);
-    if sparse { make_sparse(&w); }
+    if sparse { make_sparse(part.file()); }
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(w);
-            let _ = fs::remove_file(&part);
             return Err("已停止".into());
         }
         let n = r.read(&mut buf).map_err(|e| format!("读 {} 时出错：{e}", src.display()))?;
         if n == 0 { break; }
         h.update(&buf[..n]);
         if sparse && buf[..n].iter().all(|&b| b == 0) {
-            w.seek(SeekFrom::Current(n as i64)).map_err(|e| e.to_string())?;
+            part.file().seek(SeekFrom::Current(n as i64)).map_err(|e| e.to_string())?;
         } else {
-            w.write_all(&buf[..n]).map_err(|e| format!("写 {} 时出错：{e}", part.display()))?;
+            part.file().write_all(&buf[..n]).map_err(|e| format!("写 {} 时出错：{e}", part.path.display()))?;
         }
         on_bytes(n as u64);
     }
+    let w = part.file();
     w.set_len(len).map_err(|e| e.to_string())?;
     w.sync_all().map_err(|e| format!("落盘失败：{e}"))?;
     if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
         let _ = w.set_times(fs::FileTimes::new().set_modified(t));
     }
-    drop(w);
+    part.close();
     let want = *h.finalize().as_bytes();
-    let got = hash_file(&part).map_err(|e| format!("读回副本失败：{e}"))?;
+    let got = hash_file(&part.path).map_err(|e| format!("读回副本失败：{e}"))?;
     if got != want {
-        let _ = fs::remove_file(&part);
         return Err(format!("{} 复制后校验和不一致，已丢弃这份副本", src.display()));
     }
-    fs::rename(&part, dst).map_err(|e| format!("整理副本失败：{e}"))?;
+    part.place(dst).map_err(|e| format!("整理副本失败：{e}"))?;
     Ok(hex(&want))
 }
 
@@ -486,6 +536,116 @@ mod tests {
         let fin = run(&j, &r, &app, &Control::default(), &probes, |_| {}).unwrap();
         assert!(fin.linked);
         assert_eq!(tree_hashes(&j.src), before);
+    }
+
+    /// `<dir>/in/<name>` with `len` bytes of non-trivial content, and an empty `<dir>/out`.
+    fn one_file(dir: &Path, name: &str, len: usize) -> (PathBuf, PathBuf) {
+        let (i, o) = (dir.join("in"), dir.join("out"));
+        fs::create_dir_all(&i).unwrap();
+        fs::create_dir_all(&o).unwrap();
+        let src = i.join(name);
+        fs::write(&src, (0..len).map(|k| (k % 251) as u8).collect::<Vec<u8>>()).unwrap();
+        (src, o.join(name))
+    }
+
+    const USERS: &[u8] = b"someone else's half-finished download";
+
+    #[test]
+    fn copy_leaves_no_temp_file_behind() {
+        let d = crate::testutil::tmp();
+        let (src, out) = one_file(d.path(), "a.bin", CHUNK + 17);
+        let h = copy_verified(&src, &out, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(h, hex(&hash_file(&src).unwrap()));
+        assert!(fs::read(&out).unwrap() == fs::read(&src).unwrap(), "copy differs from the source");
+        assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin"]);
+    }
+
+    #[test]
+    fn copy_never_touches_an_existing_part_file() {
+        let d = crate::testutil::tmp();
+        let (src, out) = one_file(d.path(), "a.bin", CHUNK + 17);
+        let theirs = out.with_file_name("a.bin.part");
+        fs::write(&theirs, USERS).unwrap();
+        copy_verified(&src, &out, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(fs::read(&theirs).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", theirs.display());
+        assert!(fs::read(&out).unwrap() == fs::read(&src).unwrap(), "copy differs from the source");
+        assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin", "a.bin.part"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_copy_removes_only_its_own_temp_file() {
+        let d = crate::testutil::tmp();
+        let (src, out) = one_file(d.path(), "a.bin", 2 * CHUNK + 17);
+        let theirs = out.with_file_name("a.bin.part");
+        fs::write(&theirs, USERS).unwrap();
+        // the first chunk copies, the second read fails
+        let holder = File::open(&src).unwrap();
+        crate::testutil::lock_from(&holder, CHUNK as u64);
+        let mut seen = 0u64;
+        let err = copy_verified(&src, &out, &AtomicBool::new(false), |n| seen += n).unwrap_err();
+        drop(holder);
+        assert_eq!(seen, CHUNK as u64, "failed part-way through, not before the copy started: {err}");
+        assert!(fs::read(&theirs).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", theirs.display());
+        assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin.part"], "own temp file cleaned up, nothing else");
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn stopped_copy_removes_only_its_own_temp_file() {
+        let d = crate::testutil::tmp();
+        let (src, out) = one_file(d.path(), "a.bin", 2 * CHUNK + 17);
+        let theirs = out.with_file_name("a.bin.part");
+        fs::write(&theirs, USERS).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = copy_verified(&src, &out, &cancel, |_| cancel.store(true, Ordering::Relaxed)).unwrap_err();
+        assert_eq!(err, "已停止");
+        assert!(fs::read(&theirs).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", theirs.display());
+        assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin.part"]);
+    }
+
+    #[test]
+    fn temp_name_skips_every_taken_name() {
+        let d = crate::testutil::tmp();
+        let (src, out) = one_file(d.path(), "a.bin", 17);
+        let taken = [out.with_file_name("a.bin.part"), out.with_file_name("a.bin.2.part")];
+        for t in &taken { fs::write(t, USERS).unwrap(); }
+        copy_verified(&src, &out, &AtomicBool::new(false), |_| {}).unwrap();
+        for t in &taken { assert!(fs::read(t).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", t.display()); }
+        assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin", "a.bin.2.part", "a.bin.part"]);
+    }
+
+    /// Regression guard: the modules that write next to user files never open a file in a way that
+    /// can truncate or replace one that is already there. Temporary files go through `OwnTemp`.
+    #[test]
+    fn copy_modules_never_truncate_existing_files() {
+        for (module, text) in [("migrate.rs", include_str!("migrate.rs")), ("rules.rs", include_str!("rules.rs"))] {
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            for banned in ["File::create", "truncate(true)", "fs::copy("] {
+                assert!(!code.contains(banned), "{module} uses {banned}: create temporary files with OwnTemp (create_new) instead");
+            }
+            assert_eq!(code.matches("create_new(true)").count(), usize::from(module == "migrate.rs"), "{module}: only OwnTemp::create opens new files");
+        }
+    }
+
+    /// A resumed migration whose target already holds a `<file>.part` for a file still to copy.
+    #[test]
+    fn resumed_migration_keeps_existing_part_files() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let before = tree_hashes(&j.src);
+        let probes = Probes { free_bytes: &|_| u64::MAX, running: &|_| false };
+        let ctl = Control::default();
+        let n = AtomicUsize::new(0);
+        run(&j, &r, &app, &ctl, &probes, |e| { if matches!(e, Event::Progress(_)) && n.fetch_add(1, Ordering::Relaxed) == 2 { ctl.cancel.store(true, Ordering::Relaxed); } }).unwrap_err();
+        let journal: Journal = serde_json::from_slice(&fs::read(journal_path(&j.dst)).unwrap()).unwrap();
+        let planted: Vec<PathBuf> = before.keys().filter(|k| !journal.done.contains_key(*k))
+            .map(|k| { let p = j.dst.join(format!("{k}.part")); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(&p, USERS).unwrap(); p }).collect();
+        assert!(!planted.is_empty());
+        run(&j, &r, &app, &Control::default(), &probes, |_| {}).unwrap();
+        for p in &planted { assert!(fs::read(p).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", p.display()); }
+        let copied: BTreeMap<String, String> = tree_hashes(&j.dst).into_iter().filter(|(k, _)| !k.ends_with(".part")).collect();
+        assert_eq!(copied, before);
     }
 
     #[test]
