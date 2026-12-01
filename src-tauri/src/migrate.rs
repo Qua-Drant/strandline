@@ -1075,6 +1075,105 @@ mod tests {
         assert_eq!(copied, before);
     }
 
+    /// Every file under `root` except those under `skip`: (path, size, modified, hash), and the
+    /// folders. Equal snapshots mean nothing was written, created, moved or removed there.
+    fn snapshot_outside(root: &Path, skip: &Path) -> Vec<(String, Option<(u64, Option<SystemTime>, String)>)> {
+        let mut v: Vec<_> = jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten()
+            .filter(|e| !is_within(&e.path(), skip))
+            .map(|e| {
+                let p = e.path();
+                let file = e.file_type.is_file().then(|| {
+                    let m = fs::metadata(&p).unwrap();
+                    (m.len(), m.modified().ok(), hex(&hash_file(&p).unwrap()))
+                });
+                (p.to_string_lossy().to_string(), file)
+            }).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// The journal sits next to the target and is read back as data: a key that is not a plain
+    /// relative path (`..`, absolute, a drive prefix, a root, `.`, empty) must never become a path.
+    /// The run fails as for any damaged journal, and nothing outside the target is touched — the
+    /// sentinel files the forged keys point at, the source, the journal itself.
+    #[test]
+    fn a_forged_journal_key_fails_safe_and_touches_nothing_outside_the_target() {
+        let mut failures = Vec::new();
+        for case in ["parent", "parent backslash", "nested parent", "absolute", "verbatim", "drive prefix", "root", "root slash", "dot", "empty"] {
+            let (dir, r, app) = setup();
+            let j = job(&r);
+            interrupt_after(&j, |rel| rel.contains("real"));
+            // sentinels just outside the target
+            let beside = j.dst.parent().unwrap().join("sentinel.txt");
+            fs::write(&beside, b"outside the target, beside it").unwrap();
+            let abs = r.drive.join("abs-sentinel.txt");
+            fs::write(&abs, b"outside the target, elsewhere").unwrap();
+            let abs_s = abs.to_string_lossy().to_string();
+            let key = match case {
+                "parent" => "../sentinel.txt".to_string(),
+                "parent backslash" => r"..\sentinel.txt".to_string(),
+                "nested parent" => "blobs/../../sentinel.txt".to_string(),
+                "absolute" => abs_s.clone(),
+                "verbatim" => format!(r"\?\{abs_s}"),
+                "drive prefix" => format!("{}sentinel.txt", &abs_s[..2]),
+                "root" => r"\sentinel.txt".to_string(),
+                "root slash" => "/".to_string(),
+                "dot" => ".".to_string(),
+                _ => String::new(),
+            };
+            let jp = journal_path(&j.dst);
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&jp).unwrap()).unwrap();
+            v["done"][key.as_str()] = serde_json::json!([29, hex(&hash_file(&beside).unwrap())]);
+            fs::write(&jp, serde_json::to_vec(&v).unwrap()).unwrap();
+
+            let before = snapshot_outside(dir.path(), &j.dst);
+            let res = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {});
+            let after = snapshot_outside(dir.path(), &j.dst);
+            match &res {
+                Err(e) if e.contains("迁移日志") && e.contains("损坏") => {}
+                other => failures.push(format!("{case} ({key:?}): expected a damaged-journal failure, got {other:?}")),
+            }
+            if before != after {
+                let gone: Vec<_> = before.iter().filter(|x| !after.contains(x)).map(|x| &x.0).collect();
+                let new: Vec<_> = after.iter().filter(|x| !before.contains(x)).map(|x| &x.0).collect();
+                failures.push(format!("{case} ({key:?}): outside the target changed; before-only {gone:?}, after-only {new:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// A journal write that fails part-way must leave the previous journal whole and parseable, and
+    /// no temporary file next to it. The failure is a real I/O error with no hook in the code under
+    /// test: another handle locks the journal from just past its current end, so reading it still
+    /// works, but rewriting it in place once it grows (after the last file is copied) truncates it and
+    /// then fails to write the new content.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_write_that_fails_part_way_leaves_the_old_journal_whole() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let last = "blobs/real5";
+        let keys = interrupt_after(&j, |rel| Path::new(rel) != Path::new(last));
+        let jp = journal_path(&j.dst);
+        let old_len = fs::metadata(&jp).unwrap().len();
+        let beside = crate::testutil::names(jp.parent().unwrap());
+        let ctl = Control::default();
+        {
+            let lock = File::open(&jp).unwrap();
+            crate::testutil::lock_from(&lock, old_len + 40);
+            // stop at the next check once the last file has been copied (and the journal saved)
+            let stop = |_: &[String]| { let copied = j.dst.join(last).exists(); if copied { ctl.cancel.store(true, Ordering::Relaxed); } copied };
+            let probes = Probes { free_bytes: &|_| u64::MAX, running: &stop };
+            let res = run(&j, &r, &app, &ctl, &probes, |_| {});
+            assert!(res.is_err(), "{res:?}");
+        }
+        let now = fs::read(&jp).unwrap();
+        let parsed = serde_json::from_slice::<serde_json::Value>(&now);
+        let done: Vec<String> = parsed.as_ref().ok().and_then(|v| v["done"].as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        assert!(parsed.is_ok() && keys.iter().all(|k| done.contains(k)), "journal damaged: {} bytes ({old_len} before): {:?}", now.len(), String::from_utf8_lossy(&now));
+        assert_eq!(crate::testutil::names(jp.parent().unwrap()), beside, "no temporary file left next to the journal");
+    }
+
     #[test]
     fn pauses_while_the_app_runs_and_refuses_unsafe_jobs() {
         let (_d, r, app) = setup();
