@@ -149,8 +149,10 @@ pub fn recycle(paths: &[PathBuf], target: &Roots, app_data: &Path) -> Outcome {
 /// [`recycle`] with the Recycle Bin facts coming from `bin`.
 pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dyn BinProbe) -> Outcome {
     let mut out = Outcome { recycled: Vec::new(), skipped: Vec::new() };
-    let initial_bin = bin.used(Recycled(&target.drive));
-    let mut batch_bytes = 0u64;
+    // per volume: bytes its bin held before this batch + bytes this batch moved into it. Limit and
+    // usage both come from the volume that holds the item, which may not be the target drive (a
+    // migration recycles old copies on the destination drive).
+    let mut bins: std::collections::HashMap<PathBuf, (u64, u64)> = std::collections::HashMap::new();
     for p in paths {
         if !p.exists() && std::fs::symlink_metadata(p).is_err() {
             continue;
@@ -160,7 +162,8 @@ pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dy
             continue;
         }
         let size = size_on_disk(p);
-        let (max, nuke) = bin.limits(Recycled(p));
+        let item = Recycled(p);
+        let (max, nuke) = bin.limits(item);
         if nuke {
             out.skipped.push(Skipped { name: name_of(p), reason: "这块磁盘的回收站设成了「不移入回收站，直接删除」，为防止找不回，没有处理".into() });
             continue;
@@ -169,6 +172,8 @@ pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dy
             out.skipped.push(Skipped { name: name_of(p), reason: format!("有 {:.1} GB，超过回收站上限 {:.1} GB，Windows 会直接永久删除，所以没有处理", size as f64 / 1073741824.0, max as f64 / 1073741824.0) });
             continue;
         }
+        let vol = bin.volume(item);
+        let (initial_bin, batch_bytes) = *bins.entry(vol.clone()).or_insert_with(|| (bin.used(item), 0));
         if initial_bin.saturating_add(batch_bytes).saturating_add(size) > max {
             out.skipped.push(Skipped {
                 name: name_of(p),
@@ -183,7 +188,9 @@ pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dy
         }
         match trash::delete(p) {
             Ok(()) if !p.exists() => {
-                batch_bytes = batch_bytes.saturating_add(size);
+                if let Some(b) = bins.get_mut(&vol) {
+                    b.1 = b.1.saturating_add(size);
+                }
                 out.recycled.push((p.clone(), size));
             }
             Ok(()) => out.skipped.push(Skipped { name: name_of(p), reason: "有文件正在使用，没有移入回收站".into() }),
@@ -360,6 +367,38 @@ mod tests {
         assert!(o.skipped[0].reason.contains("回收站现有"), "{}", o.skipped[0].reason);
         assert!(files[0].exists());
         assert!(bin.asked.borrow().iter().all(|p| p.starts_with(&dst)), "bin usage asked for {:?}, not for the item's volume", bin.asked.borrow());
+    }
+
+    #[test]
+    fn each_volume_is_charged_only_for_its_own_items() {
+        // one batch over two volumes: the source item fits the source bin, the target items fill
+        // the target bin; neither volume's usage or batch bytes leak into the other's check
+        let (dir, r, dst, mut files) = old_copies(2, 15);
+        let on_src = r.drive.join("src").join("left.bin");
+        std::fs::write(&on_src, vec![7u8; 15]).unwrap();
+        files.insert(0, on_src.clone());
+        let bin = TwoVolumes { dst: dst.clone(), src_used: 0, src_max: 20, dst_used: 970, dst_max: 1000, asked: Default::default() };
+        let o = recycle_with(&files, &r, &dir.path().join("appdata"), &bin);
+        put_back(&o);
+        let got: Vec<&PathBuf> = o.recycled.iter().map(|x| &x.0).collect();
+        assert_eq!(got, vec![&files[0], &files[1], &files[2]], "{:?}", o.skipped.iter().map(|s| &s.reason).collect::<Vec<_>>());
+        let asked = bin.asked.borrow();
+        assert_eq!(asked.len(), 2, "usage read once per volume: {asked:?}");
+        assert!(asked[0] == on_src && asked[1].starts_with(&dst), "{asked:?}");
+    }
+
+    /// Deterministic guard against the regression: `recycle_with` must take bin usage and limits only
+    /// from the probe, about the item (`Recycled(p)`), never from `target.drive` or a direct query.
+    #[test]
+    fn recycle_with_reads_the_bin_of_the_item_only() {
+        let src = include_str!("recycle.rs");
+        let start = src.find("pub fn recycle_with(").expect("recycle_with");
+        let body = &src[start..start + src[start..].find("\n}\n").expect("end of recycle_with")];
+        for banned in ["target.drive", "recycle_bin_bytes", "bin_limits", "SHQueryRecycleBin", "volume_root"] {
+            assert!(!body.contains(banned), "recycle_with must not use `{banned}`: ask the BinProbe about the item instead");
+        }
+        let made: Vec<&str> = body.match_indices("Recycled(").map(|(i, _)| &body[i..i + body[i..].find(')').unwrap() + 1]).collect();
+        assert_eq!(made, vec!["Recycled(p)"], "a Recycled may only wrap the path being recycled");
     }
 
     #[test]
