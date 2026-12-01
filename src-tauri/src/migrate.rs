@@ -3,12 +3,24 @@
 //! 1. guard both ends, refuse links, check the target volume has room
 //! 2. copy file by file in chunks; hash the source while reading (BLAKE3), write to a temporary
 //!    file of its own (`name.part`, or `name.2.part`… if that name is taken — never an existing
-//!    file), fsync, read the copy back and compare hashes, then rename into place and record the
-//!    file in a journal next to the target — an interrupted run resumes from the journal
+//!    file), fsync, read the copy back and compare hashes, check the source's size and modification
+//!    time did not change while it was read, then rename into place and record the file in a journal
+//!    next to the target — an interrupted run resumes from the journal, but trusts an entry only
+//!    if both the source and the copy still hash to the recorded value
 //! 3. optionally re-read every copied file once more
-//! 4. rename the source to `<name>.strandline-old`, create a directory junction at the old path
-//!    pointing to the new folder, and check the data is reachable through it (rolled back if not)
-//! 5. move the backup to the Recycle Bin; if the bin cannot hold it, keep it and say where
+//! 4. rename the source to `<name>.strandline-old`, re-hash every file in it while it is locked
+//!    against writers and compare with the copy (nothing added, nothing missing), create a
+//!    directory junction at the old path pointing to the new folder, and check the data is
+//!    reachable through it
+//! 5. move the backup to the Recycle Bin. If the bin refuses it (too large, set to delete at once,
+//!    protected, a file in use), stop and put the original back: a folder left on disk can still
+//!    be written through its path after any check, so it cannot be shown to match the copy. Then
+//!    re-hash it once more where it now lies: Windows cannot move a folder while any file in it is
+//!    open, so a file that reached the bin can no longer be written by path or by an old handle,
+//!    and anything written through the backup path after step 4 shows up here
+//!
+//! A failed check in step 4 or 5 puts the original back (out of the bin, junction removed, old
+//! name restored). If that fails too, the error says exactly where the original is.
 //!
 //! The source is never deleted before the copy is verified, and nothing is ever deleted
 //! permanently: at worst a complete, verified copy exists in both places.
@@ -23,7 +35,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CHUNK: usize = 4 << 20;
 
@@ -59,7 +71,9 @@ pub enum Event {
 #[derive(Debug, PartialEq)]
 pub struct Finish {
     pub bytes: u64,
-    /// backup kept on disk because the Recycle Bin could not take it
+    /// Always `None` now: a migration whose backup the Recycle Bin refuses puts the original back
+    /// and fails instead of keeping the backup on disk. The field stays so existing callers and
+    /// the result's shape keep working.
     pub kept_backup: Option<PathBuf>,
     /// backup path that went to the Recycle Bin (for undo)
     pub recycled_backup: Option<PathBuf>,
@@ -125,7 +139,23 @@ fn make_sparse(f: &File) {
 fn make_sparse(_: &File) {}
 
 fn hash_file(p: &Path) -> std::io::Result<[u8; 32]> {
-    let mut f = File::open(p)?;
+    hash_open(File::open(p)?)
+}
+
+/// Hash a file while no one else may write to it: opening fails if another program already has
+/// it open for writing, and no one can open it for writing until the hash is done.
+fn hash_file_locked(p: &Path) -> std::io::Result<[u8; 32]> {
+    let mut o = File::options();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    hash_open(o.open(p)?)
+}
+
+fn hash_open(mut f: File) -> std::io::Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -134,6 +164,52 @@ fn hash_file(p: &Path) -> std::io::Result<[u8; 32]> {
         h.update(&buf[..n]);
     }
     Ok(*h.finalize().as_bytes())
+}
+
+/// Size and modification time of a file: if either moves while the file is read, the read may
+/// mix old and new content.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn stamp(p: &Path) -> std::io::Result<Stamp> {
+    let m = fs::metadata(p)?;
+    Ok(Stamp { len: m.len(), modified: m.modified().ok() })
+}
+
+/// A journal entry from an earlier run is trusted only if the source still hashes to what was
+/// copied, did not change while being hashed, and the copy still holds the same bytes.
+fn still_copied(src: &Path, out: &Path, want: &str) -> Option<Stamp> {
+    let before = stamp(src).ok()?;
+    let same = hex(&hash_file(src).ok()?) == want && hex(&hash_file(out).ok()?) == want;
+    (same && stamp(src).ok()? == before).then_some(before)
+}
+
+/// At the switch, every file under `root` (the renamed source) must hold exactly the bytes that
+/// were copied: read each one again while it is locked against writers and compare hashes.
+/// Nothing new may have appeared and nothing may be missing.
+fn same_as_copy(root: &Path, copied: &BTreeMap<String, Stamp>, hashes: &BTreeMap<String, (u64, String)>, cancel: &AtomicBool, mut on_file: impl FnMut(usize)) -> Result<(), String> {
+    let mut seen = 0;
+    for e in jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten().filter(|e| e.file_type.is_file()) {
+        if cancel.load(Ordering::Relaxed) { return Err("已停止，原文件夹没动，新位置的副本保留".into()); }
+        let p = e.path();
+        let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().to_string();
+        let changed = || format!("{rel} 在复制之后有改动（或是新加的），原文件夹没动，重试会复制最新的内容");
+        let (Some(st), Some((_, want))) = (copied.get(&rel), hashes.get(&rel)) else { return Err(changed()) };
+        let got = hash_file_locked(&p).map_err(|e| match e.raw_os_error() {
+            Some(32) => format!("有程序正在写入 {rel}，暂时不能切换，原文件夹没动"),
+            _ => format!("核对 {rel} 失败：{e}，原文件夹没动"),
+        })?;
+        if hex(&got) != *want || stamp(&p).ok().as_ref() != Some(st) { return Err(changed()); }
+        seen += 1;
+        on_file(seen);
+    }
+    if seen != copied.len() {
+        return Err("原文件夹里有文件在复制之后被删掉或改名了，原文件夹没动，请检查后重试".into());
+    }
+    Ok(())
 }
 
 /// A temporary file this copy created itself. Until `place` renames it into position, dropping it
@@ -187,12 +263,14 @@ impl Drop for OwnTemp {
     }
 }
 
-/// Copy one file and prove the copy: hash while reading the source, fsync, re-read the copy.
-/// The copy goes to a temporary file of its own, removed on every failure.
-fn copy_verified(src: &Path, dst: &Path, cancel: &AtomicBool, mut on_bytes: impl FnMut(u64)) -> Result<String, String> {
+/// Copy one file and prove the copy: hash while reading the source, fsync, re-read the copy,
+/// and make sure the source did not change underneath. The copy goes to a temporary file of its
+/// own, removed on every failure. Returns the hash and the source's stamp.
+fn copy_verified(src: &Path, dst: &Path, cancel: &AtomicBool, mut on_bytes: impl FnMut(u64)) -> Result<(String, Stamp), String> {
     if crate::winfs::is_cloud(src) {
         return Err(format!("{} 只在云端，没有复制（避免触发下载）", src.display()));
     }
+    let before = stamp(src).map_err(|e| format!("读不了 {}：{e}", src.display()))?;
     let mut r = File::open(src).map_err(|e| format!("读不了 {}：{e}", src.display()))?;
     let len = r.metadata().map(|m| m.len()).unwrap_or(0);
     let mut part = OwnTemp::create(dst)?;
@@ -226,8 +304,11 @@ fn copy_verified(src: &Path, dst: &Path, cancel: &AtomicBool, mut on_bytes: impl
     if got != want {
         return Err(format!("{} 复制后校验和不一致，已丢弃这份副本", src.display()));
     }
+    if stamp(src).ok() != Some(before) {
+        return Err(format!("{} 在复制过程中有改动，已丢弃这份副本，原文件没动", src.display()));
+    }
     part.place(dst).map_err(|e| format!("整理副本失败：{e}"))?;
-    Ok(hex(&want))
+    Ok((hex(&want), before))
 }
 
 /// Copy one file with the same verification (used by rules moving across volumes).
@@ -326,36 +407,62 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     let mut last_check = Instant::now();
     let save = |j: &Journal| { let _ = fs::write(&jpath, serde_json::to_vec(j).unwrap_or_default()); };
 
+    // a file an earlier run copied but that is no longer in the source (removed, or renamed) must
+    // not reach the new folder: the junction would bring it back. Its copy goes to the Recycle Bin
+    let current: std::collections::BTreeSet<String> = files.iter()
+        .filter_map(|f| f.strip_prefix(src).ok()).map(|p| p.to_string_lossy().to_string()).collect();
+    let gone: Vec<String> = journal.done.keys().filter(|rel| !current.contains(*rel)).cloned().collect();
+    if !gone.is_empty() {
+        let copies: Vec<PathBuf> = gone.iter().map(|rel| dst.join(rel)).collect();
+        if let Some(s) = recycle::recycle(&copies, target, app_data).skipped.first() {
+            return Err(format!("{} 已经不在原文件夹里，但新位置还有它之前的副本，没能移进回收站（{}）。原文件夹没动", s.name, s.reason));
+        }
+        for rel in gone { journal.done.remove(&rel); }
+        save(&journal);
+    }
+
     // empty folders too
     for e in jwalk::WalkDir::new(src).follow_links(false).skip_hidden(false).into_iter().flatten().filter(|e| e.file_type.is_dir()) {
         let rel = e.path().strip_prefix(src).map(|p| p.to_path_buf()).unwrap_or_default();
         let _ = fs::create_dir_all(dst.join(rel));
     }
+    // what each source file looked like when it was copied (or re-checked), for the switch
+    let mut copied: BTreeMap<String, Stamp> = BTreeMap::new();
     for f in &files {
         let rel = f.strip_prefix(src).map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        let size = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
         let out = dst.join(&rel);
-        if let Some((s, _)) = journal.done.get(&rel)
-            && *s == size && fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false) {
-                done_bytes += size;
+        if let Some((_, h)) = journal.done.get(&rel) {
+            if ctl.cancel.load(Ordering::Relaxed) { return Err("已停止".into()); }
+            if let Some(st) = still_copied(f, &out, h) {
+                done_bytes += st.len;
+                copied.insert(rel, st);
+                if last_emit.elapsed() > Duration::from_millis(150) {
+                    last_emit = Instant::now();
+                    emit(Event::Progress(done_bytes as f64 / total as f64 * 90.0));
+                }
                 continue;
             }
+            // the source or the copy changed since the earlier run: copy it again
+            journal.done.remove(&rel);
+            save(&journal);
+        }
         if last_check.elapsed() > Duration::from_secs(2) {
             last_check = Instant::now();
             wait_if_running(done_bytes as f64 / total as f64 * 90.0, &mut emit)?;
         }
         if let Some(d) = out.parent() { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
         let base = done_bytes;
-        let mut copied = 0u64;
-        let hash = copy_verified(f, &out, &ctl.cancel, |n| {
-            copied += n;
+        let mut read = 0u64;
+        let (hash, st) = copy_verified(f, &out, &ctl.cancel, |n| {
+            read += n;
             if last_emit.elapsed() > Duration::from_millis(150) {
                 last_emit = Instant::now();
-                emit(Event::Progress((base + copied) as f64 / total as f64 * 90.0));
+                emit(Event::Progress((base + read) as f64 / total as f64 * 90.0));
             }
         }).inspect_err(|_| save(&journal))?;
-        done_bytes += size;
-        journal.done.insert(rel, (size, hash));
+        done_bytes += st.len;
+        journal.done.insert(rel.clone(), (st.len, hash));
+        copied.insert(rel, st);
         save(&journal);
     }
     emit(Event::Progress(90.0));
@@ -389,6 +496,21 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    // checked after the rename, so a change made while the switch was paused is caught too, and
+    // nothing can open the old path for writing any more
+    let n_files = copied.len().max(1);
+    let checked = same_as_copy(&backup, &copied, &journal.done, &ctl.cancel, |i| {
+        if i % 16 == 0 { emit(Event::Progress(96.0 + 1.9 * i as f64 / n_files as f64)); }
+    });
+    if let Err(e) = checked {
+        rename_retry(&backup, src).map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+        return Err(e);
+    }
+    // undo the switch: drop the junction (if any) and give the original its name back
+    let put_back = || {
+        if job.link { let _ = junction::delete(src).or_else(|_| fs::remove_dir(src)); }
+        fs::rename(&backup, src)
+    };
     if job.link {
         let linked = junction::create(dst, src).map_err(|e| e.to_string()).and_then(|_| {
             // prove the data is reachable through the old path
@@ -399,19 +521,40 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             }
         });
         if let Err(e) = linked {
-            let _ = junction::delete(src).or_else(|_| fs::remove_dir(src));
-            fs::rename(&backup, src).map_err(|e2| format!("建立联接失败（{e}），而且没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+            put_back().map_err(|e2| format!("建立联接失败（{e}），而且没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
             return Err(format!("建立目录联接失败，已恢复原样：{e}"));
         }
     }
     emit(Event::Progress(98.0));
-    let _ = fs::remove_file(&jpath);
 
-    // backup → Recycle Bin (kept on disk if the bin cannot hold it)
+    // backup → Recycle Bin, then the last content check where it now lies: something may have
+    // written through the backup path since the check above
     let o = recycle::recycle(std::slice::from_ref(&backup), target, app_data);
-    let (kept, recycled) = if o.recycled.is_empty() { (Some(backup), None) } else { (None, Some(backup)) };
+    if o.recycled.is_empty() {
+        let why = o.skipped.first().map(|s| s.reason.clone()).unwrap_or_default();
+        put_back().map_err(|e2| format!("旧文件夹没能移进回收站（{why}），迁移已停止，但没能把它改回原名（{e2}）。原数据在 {}", backup.display()))?;
+        return Err(format!("旧文件夹没能移进回收站（{why}），无法确认切换期间没有程序改过它，迁移已停止，原文件夹已放回 {}。新位置的副本保留，处理好之后重试会接着迁移", src.display()));
+    }
+    emit(Event::Progress(98.5));
+    let last = recycle::in_bin(&backup).and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
+        if i % 16 == 0 { emit(Event::Progress(98.5 + 1.4 * i as f64 / n_files as f64)); }
+    }));
+    if let Err(e) = last {
+        if let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
+            .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
+            // leave the old path empty rather than pointing at a copy that is not the latest
+            if job.link {
+                let _ = junction::delete(src);
+                let _ = fs::remove_dir(src);
+            }
+            return Err(format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display()));
+        }
+        put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+        return Err(e);
+    }
+    let _ = fs::remove_file(&jpath);
     emit(Event::Progress(100.0));
-    Ok(Finish { bytes: done_bytes, kept_backup: kept, recycled_backup: recycled, linked: job.link })
+    Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link })
 }
 
 /// Rename, retrying for a few seconds: antivirus and the search indexer briefly hold files that
@@ -538,6 +681,290 @@ mod tests {
         assert_eq!(tree_hashes(&j.src), before);
     }
 
+    fn no_probes() -> Probes<'static> {
+        Probes { free_bytes: &|_| u64::MAX, running: &|_| false }
+    }
+
+    /// Leave the target exactly as an interrupted run does: the files `pick` chooses copied and
+    /// recorded in the journal, nothing else. Deterministic, unlike cancelling on a progress tick.
+    fn interrupt_after(j: &Job, pick: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut journal = Journal { src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string(), ..Default::default() };
+        for (rel, _) in tree_hashes(&j.src) {
+            if !pick(&rel) { continue; }
+            let out = j.dst.join(&rel);
+            fs::create_dir_all(out.parent().unwrap()).unwrap();
+            fs::copy(j.src.join(&rel), &out).unwrap();
+            journal.done.insert(rel.clone(), (fs::metadata(&out).unwrap().len(), hex(&hash_file(&out).unwrap())));
+        }
+        fs::write(journal_path(&j.dst), serde_json::to_vec(&journal).unwrap()).unwrap();
+        journal.done.into_keys().collect()
+    }
+
+    /// Change every byte of `p` but keep its length; optionally keep its modification time too,
+    /// as tools that restore timestamps do.
+    fn rewrite_same_len(p: &Path, keep_mtime: bool) {
+        let t = fs::metadata(p).unwrap().modified().unwrap();
+        let b: Vec<u8> = fs::read(p).unwrap().into_iter().map(|x| !x).collect();
+        fs::write(p, &b).unwrap();
+        let t = if keep_mtime { t } else { t + Duration::from_secs(3600) };
+        File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    fn real(j: &Job, i: u8) -> PathBuf {
+        j.src.join("blobs").join(format!("real{i}"))
+    }
+
+    #[test]
+    fn resumes_an_interrupted_copy() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let before = tree_hashes(&j.src);
+        let journaled = interrupt_after(&j, |rel| rel.contains("real"));
+        assert!(!journaled.is_empty() && journaled.len() < before.len());
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert!(fin.linked && fin.recycled_backup.is_some());
+        assert_eq!(tree_hashes(&j.dst), before);
+        assert_eq!(tree_hashes(&j.src), before, "readable through the old path");
+    }
+
+    #[test]
+    fn a_journaled_file_rewritten_at_the_same_length_is_copied_again() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        interrupt_after(&j, |rel| rel.contains("real"));
+        let stale = hex(&hash_file(&real(&j, 1)).unwrap());
+        // same length and the same modification time: only the content tells it apart
+        rewrite_same_len(&real(&j, 1), true);
+        let now = tree_hashes(&j.src);
+        assert_ne!(now[&format!("blobs{}real1", std::path::MAIN_SEPARATOR)], stale);
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.dst), now, "the new content was copied, not the stale journal entry");
+        assert_eq!(tree_hashes(&j.src), now, "the old path shows the new content");
+    }
+
+    #[test]
+    fn a_source_changed_after_its_copy_keeps_the_source_and_fails() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        interrupt_after(&j, |rel| rel.contains("real"));
+        let victim = real(&j, 2);
+        let mut changed = None;
+        // the resumed run has copied everything (90%); the file changes before the switch
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(90.0) && changed.is_none() {
+                rewrite_same_len(&victim, false);
+                changed = Some(fs::read(&victim).unwrap());
+            }
+        }).unwrap_err();
+        assert!(err.contains("改动"), "{err}");
+        assert!(j.src.is_dir() && !is_reparse(&j.src), "source folder stays where it was");
+        assert_eq!(fs::read(&victim).unwrap(), changed.unwrap(), "the new content is kept in the source");
+        assert!(journal_path(&j.dst).exists(), "still resumable");
+
+        // retrying picks up the change
+        let now = tree_hashes(&j.src);
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.dst), now);
+    }
+
+    #[test]
+    fn a_source_rewritten_after_its_copy_with_the_same_length_and_time_is_caught() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let victim = real(&j, 4);
+        let mut changed = None;
+        // a fresh run has copied everything (90%); the file then gets new bytes but keeps its
+        // length and modification time, so only its content tells it apart
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(90.0) && changed.is_none() {
+                rewrite_same_len(&victim, true);
+                changed = Some(fs::read(&victim).unwrap());
+            }
+        }).unwrap_err();
+        assert!(err.contains("改动"), "{err}");
+        assert!(j.src.is_dir() && !is_reparse(&j.src), "source folder stays where it was");
+        assert_eq!(fs::read(&victim).unwrap(), changed.unwrap(), "the new content is kept in the source");
+
+        let now = tree_hashes(&j.src);
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.dst), now, "the retry copied the new content");
+        assert_eq!(tree_hashes(&j.src), now);
+    }
+
+    /// Run a migration and, at the sync point after the switch's content check (98%: junction in
+    /// place, backup not yet in the Recycle Bin), let `meddle` act on the backup folder by its path.
+    /// Returns the result and what the backup held right after `meddle`.
+    fn meddle_after_the_check<T>(j: &Job, r: &Roots, app: &Path, meddle: impl FnOnce(&Path) -> T) -> (Result<Finish, String>, BTreeMap<String, String>, Option<T>) {
+        let backup = j.src.with_file_name("models.strandline-old");
+        let mut meddle = Some(meddle);
+        let (mut seen, mut kept) = (BTreeMap::new(), None);
+        let res = run(j, r, app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(98.0) && let Some(m) = meddle.take() {
+                kept = Some(m(&backup));
+                seen = tree_hashes(&backup);
+            }
+        });
+        (res, seen, kept)
+    }
+
+    #[test]
+    fn a_change_through_the_backup_after_the_check_puts_the_original_back() {
+        type Meddle = fn(&Path);
+        let cases: [(&str, Meddle); 4] = [
+            // same length, same modification time: only the content tells it apart
+            ("same size and time", |b| rewrite_same_len(&b.join("blobs").join("real5"), true)),
+            ("new time", |b| rewrite_same_len(&b.join("blobs").join("real5"), false)),
+            ("file added", |b| fs::write(b.join("blobs").join("added"), b"new").unwrap()),
+            ("file removed", |b| fs::remove_file(b.join("blobs").join("real5")).unwrap()),
+        ];
+        for (name, meddle) in cases {
+            let (_d, r, app) = setup();
+            let j = job(&r);
+            let before = tree_hashes(&j.src);
+            let (res, seen, _) = meddle_after_the_check(&j, &r, &app, meddle);
+            let err = res.expect_err(name);
+            assert!(err.contains("改动") || err.contains("删掉"), "{name}: {err}");
+            assert!(j.src.is_dir() && !is_reparse(&j.src), "{name}: the original folder is back at its path");
+            assert!(!j.src.with_file_name("models.strandline-old").exists(), "{name}");
+            assert_ne!(seen, before, "{name}: the meddling took effect");
+            assert_eq!(tree_hashes(&j.src), seen, "{name}: nothing written through the backup is lost");
+            assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
+        }
+    }
+
+    #[test]
+    fn a_backup_the_bin_will_not_take_is_put_back_not_reported_done() {
+        type Meddle = fn(&Path);
+        let cases: [(&str, Option<Meddle>); 4] = [
+            ("untouched", None),
+            ("same size and time", Some(|b| rewrite_same_len(&b.join("blobs").join("real5"), true))),
+            ("file added", Some(|b| fs::write(b.join("blobs").join("added"), b"new").unwrap())),
+            ("file removed", Some(|b| fs::remove_file(b.join("blobs").join("real5")).unwrap())),
+        ];
+        let mut reported_done = Vec::new();
+        for (name, mut meddle) in cases {
+            let (_d, r, _app) = setup();
+            let j = job(&r);
+            // 16 files, so a check of the folder reports progress once, right after its last file
+            for n in 0..8u8 { fs::write(j.src.join(format!("extra{n}")), [n]).unwrap(); }
+            let backup = j.src.with_file_name("models.strandline-old");
+            let mut seen = tree_hashes(&j.src);
+            // the backup counts as app data, so the Recycle Bin refuses it (as it refuses a folder
+            // over its size limit) and it would stay on disk, where anything after a last look at
+            // it could still write to it through its path
+            let res = run(&j, &r, &backup, &Control::default(), &no_probes(), |e| {
+                if let Event::Progress(p) = e && p > 98.5 && let Some(m) = meddle.take() {
+                    m(&backup);
+                    seen = tree_hashes(&backup);
+                }
+            });
+            let Err(err) = res else { reported_done.push(name); continue };
+            assert!(err.contains("回收站") && err.contains(&j.src.display().to_string()), "{name}: {err}");
+            assert!(j.src.is_dir() && !is_reparse(&j.src) && !backup.exists(), "{name}: the original is back at its path");
+            assert_eq!(tree_hashes(&j.src), seen, "{name}");
+            assert!(journal_path(&j.dst).exists(), "{name}: still resumable");
+        }
+        assert!(reported_done.is_empty(), "reported as done: {reported_done:?}");
+    }
+
+    #[test]
+    fn a_retry_after_a_rollback_keeps_a_removed_file_removed() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let gone = Path::new("blobs").join("real5");
+        let (res, seen, _) = meddle_after_the_check(&j, &r, &app, |b| fs::remove_file(b.join(&gone)).unwrap());
+        res.unwrap_err();
+        assert!(!j.src.join(&gone).exists() && j.dst.join(&gone).exists(), "rolled back; the earlier copy is still there");
+
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.src), seen, "the old path shows the source as it is now");
+        assert_eq!(tree_hashes(&j.dst), seen, "the copy of the removed file is gone too");
+    }
+
+    #[test]
+    fn a_failed_put_back_says_where_the_original_is() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        // after the check, a program rewrites a file through the backup path and keeps it open:
+        // the Recycle Bin cannot take the folder, and it cannot be renamed back either
+        let (res, seen, writer) = meddle_after_the_check(&j, &r, &app, |b| {
+            let p = b.join("blobs").join("real5");
+            rewrite_same_len(&p, true);
+            File::open(&p).unwrap()
+        });
+        let err = res.unwrap_err();
+        drop(writer);
+        let backup = j.src.with_file_name("models.strandline-old");
+        assert!(err.contains(&backup.display().to_string()), "{err}");
+        assert_eq!(tree_hashes(&backup), seen, "the original, with the late write, is intact at the reported path");
+    }
+
+    #[test]
+    fn a_failed_restore_from_the_bin_says_where_the_original_is() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let backup = j.src.with_file_name("models.strandline-old");
+        let mut seen = None;
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if e == Event::Progress(98.0) {
+                rewrite_same_len(&backup.join("blobs").join("real5"), true);
+                seen = Some(tree_hashes(&backup));
+            }
+            // the backup is in the Recycle Bin now; something takes its old name, so it cannot come back
+            if e == Event::Progress(98.5) { fs::create_dir(&backup).unwrap(); }
+        }).unwrap_err();
+        assert!(err.contains("回收站") && err.contains(&backup.display().to_string()), "{err}");
+        assert!(!is_reparse(&j.src) && !j.src.exists(), "the junction to the stale copy is gone");
+        let bin = recycle::in_bin(&backup).unwrap();
+        assert_eq!(tree_hashes(&bin), seen.unwrap(), "the original, with the late write, is intact in the bin");
+        fs::remove_dir(&backup).unwrap();
+        assert!(recycle::restore(std::slice::from_ref(&backup)).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_switch_check_refuses_a_file_someone_is_writing() {
+        let (_d, r, _app) = setup();
+        let p = real(&job(&r), 0);
+        let writer = File::options().write(true).open(&p).unwrap();
+        assert_eq!(hash_file_locked(&p).unwrap_err().raw_os_error(), Some(32));
+        drop(writer);
+        assert_eq!(hash_file_locked(&p).unwrap(), hash_file(&p).unwrap());
+    }
+
+    #[test]
+    fn a_source_changed_while_it_is_read_is_not_committed() {
+        let (_d, r, _app) = setup();
+        let j = job(&r);
+        let src = real(&j, 3);
+        let out = r.drive.join("copy-of-real3");
+        let mut once = false;
+        let err = copy_verified(&src, &out, &AtomicBool::new(false), |_| {
+            if !once { once = true; rewrite_same_len(&src, false); }
+        }).unwrap_err();
+        assert!(err.contains("改动"), "{err}");
+        assert!(!out.exists(), "nothing committed");
+        assert!(!r.drive.join("copy-of-real3.part").exists(), "no leftover part file");
+    }
+
+    /// Guard against the whole class: whatever happened to the source or the target between the
+    /// interruption and the resume, the finished target equals the source byte for byte.
+    #[test]
+    fn a_resume_never_trusts_a_journal_entry_the_files_disagree_with() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        interrupt_after(&j, |_| true);
+        rewrite_same_len(&real(&j, 0), true);
+        rewrite_same_len(&real(&j, 1), false);
+        fs::write(real(&j, 2), b"shorter now").unwrap();
+        // the copy itself went bad without changing length
+        rewrite_same_len(&j.dst.join("blobs").join("real3"), true);
+        let now = tree_hashes(&j.src);
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(tree_hashes(&j.dst), now);
+        assert_eq!(tree_hashes(&j.src), now);
+    }
+
     /// `<dir>/in/<name>` with `len` bytes of non-trivial content, and an empty `<dir>/out`.
     fn one_file(dir: &Path, name: &str, len: usize) -> (PathBuf, PathBuf) {
         let (i, o) = (dir.join("in"), dir.join("out"));
@@ -554,7 +981,7 @@ mod tests {
     fn copy_leaves_no_temp_file_behind() {
         let d = crate::testutil::tmp();
         let (src, out) = one_file(d.path(), "a.bin", CHUNK + 17);
-        let h = copy_verified(&src, &out, &AtomicBool::new(false), |_| {}).unwrap();
+        let (h, _) = copy_verified(&src, &out, &AtomicBool::new(false), |_| {}).unwrap();
         assert_eq!(h, hex(&hash_file(&src).unwrap()));
         assert!(fs::read(&out).unwrap() == fs::read(&src).unwrap(), "copy differs from the source");
         assert_eq!(crate::testutil::names(out.parent().unwrap()), ["a.bin"]);

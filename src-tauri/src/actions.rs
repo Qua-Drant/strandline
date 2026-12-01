@@ -373,11 +373,7 @@ pub fn start_migration(app: AppHandle, state: State<AppState>, move_id: String, 
                 let rec = UndoRecord { migration: Some((job.src.to_string_lossy().to_string(), backup.to_string_lossy().to_string(), fin.recycled_backup.is_some())), ..Default::default() };
                 let g = gb(fin.bytes);
                 let rc = Receipt { items: vec![ReceiptItem { id: move_id.clone(), name: job.src.display().to_string(), act: "keep".into(), level: "L4".into(), gb: g, undoable: true }], ..Default::default() };
-                let note = match &fin.kept_backup {
-                    Some(b) => format!("回收站放不下旧文件夹，备份留在 {}，确认无误后可以手动删除", b.display()),
-                    None if fin.linked => "原处留了目录联接，原路径照常可用".into(),
-                    None => "原路径没有保留联接".into(),
-                };
+                let note = if fin.linked { "原处留了目录联接，原路径照常可用" } else { "原路径没有保留联接" }.to_string();
                 let mut st = lock(&state.store);
                 let id = st.next_id("r");
                 st.log(ActivityEvent { id: String::new(), day: String::new(), time: String::new(), kind: "move".into(),

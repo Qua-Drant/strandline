@@ -142,6 +142,17 @@ fn friendly(e: &str) -> String {
     }
 }
 
+/// Where the item most recently recycled from `original` now lies inside the Recycle Bin.
+pub fn in_bin(original: &Path) -> Result<PathBuf, String> {
+    let want = original.to_string_lossy().to_lowercase();
+    trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?
+        .into_iter()
+        .filter(|it| it.original_path().to_string_lossy().to_lowercase() == want)
+        .max_by_key(|it| it.time_deleted)
+        .map(|it| PathBuf::from(it.id))
+        .ok_or_else(|| format!("回收站里找不到 {}", original.display()))
+}
+
 /// Put recycled items back where they were. Returns paths that could not be restored.
 pub fn restore(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let items = trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?;
