@@ -235,6 +235,60 @@ mod tests {
         assert!(o.moved.iter().all(|(f, _, _)| f.exists()));
     }
 
+    const USERS: &[u8] = b"a browser's half-finished download";
+
+    /// `<dir>/in/<name>` (`len` bytes) and the folder a rule moves it into, `<dir>/out`.
+    fn one_file(dir: &Path, name: &str, len: usize) -> (PathBuf, PathBuf) {
+        let (i, o) = (dir.join("in"), dir.join("out"));
+        fs::create_dir_all(&i).unwrap();
+        fs::create_dir_all(&o).unwrap();
+        let src = i.join(name);
+        fs::write(&src, (0..len).map(|k| (k % 251) as u8).collect::<Vec<u8>>()).unwrap();
+        (src, o.join(name))
+    }
+
+    // `move_file` takes this copy only across volumes, which a temp folder cannot stage; these tests
+    // call the cross-volume copy it uses directly.
+    const BIG: usize = 9 << 20;
+
+    #[test]
+    fn cross_volume_copy_leaves_no_temp_file() {
+        let d = crate::testutil::tmp();
+        let (src, to) = one_file(d.path(), "clip.mp4", BIG);
+        crate::migrate::copy_verified_pub(&src, &to).unwrap();
+        assert!(fs::read(&to).unwrap() == fs::read(&src).unwrap(), "copy differs from the source");
+        assert_eq!(crate::testutil::names(to.parent().unwrap()), ["clip.mp4"]);
+    }
+
+    #[test]
+    fn cross_volume_copy_keeps_an_existing_part_file() {
+        let d = crate::testutil::tmp();
+        let (src, to) = one_file(d.path(), "clip.mp4", BIG);
+        let theirs = to.with_file_name("clip.mp4.part");
+        fs::write(&theirs, USERS).unwrap();
+        crate::migrate::copy_verified_pub(&src, &to).unwrap();
+        assert!(fs::read(&theirs).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", theirs.display());
+        assert!(fs::read(&to).unwrap() == fs::read(&src).unwrap(), "copy differs from the source");
+        assert_eq!(crate::testutil::names(to.parent().unwrap()), ["clip.mp4", "clip.mp4.part"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_cross_volume_copy_cleans_only_its_own_temp_file() {
+        let d = crate::testutil::tmp();
+        let (src, to) = one_file(d.path(), "clip.mp4", BIG);
+        let theirs = to.with_file_name("clip.mp4.part");
+        fs::write(&theirs, USERS).unwrap();
+        // past the first 4 MB chunk the source cannot be read
+        let holder = fs::File::open(&src).unwrap();
+        crate::testutil::lock_from(&holder, 4 << 20);
+        assert!(crate::migrate::copy_verified_pub(&src, &to).is_err());
+        drop(holder);
+        assert!(fs::read(&theirs).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", theirs.display());
+        assert_eq!(crate::testutil::names(to.parent().unwrap()), ["clip.mp4.part"]);
+        assert!(src.exists(), "the original stays where it was");
+    }
+
     #[test]
     fn unsupported_conditions_never_run() {
         let r = Roots::for_sandbox(Path::new("D:\\nowhere"));
