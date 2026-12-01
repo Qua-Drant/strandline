@@ -72,10 +72,84 @@ pub fn bin_limits(p: &Path) -> (u64, bool) {
     }
 }
 
+/// A path `recycle` is about to move to the Recycle Bin. Only this module can make one, so a
+/// [`BinProbe`] can only be asked about the bin of the volume that holds the item being recycled.
+#[derive(Clone, Copy, Debug)]
+pub struct Recycled<'a>(&'a Path);
+
+impl Recycled<'_> {
+    pub fn path(&self) -> &Path {
+        self.0
+    }
+}
+
+/// What `recycle` needs to know about a volume's Recycle Bin. Every answer is about the volume
+/// that holds `item`. Tests inject their own; [`recycle`] uses the system's.
+pub trait BinProbe {
+    /// The root of the volume that holds `item` (identifies whose bin the item lands in).
+    fn volume(&self, item: Recycled) -> PathBuf;
+    /// (max bytes the bin keeps, bin set to delete immediately) for the volume holding `item`.
+    fn limits(&self, item: Recycled) -> (u64, bool);
+    /// Bytes already in the Recycle Bin of the volume holding `item`.
+    fn used(&self, item: Recycled) -> u64;
+}
+
+/// The real Recycle Bin of the volume that holds the item.
+struct SystemBin;
+
+impl BinProbe for SystemBin {
+    fn volume(&self, item: Recycled) -> PathBuf {
+        volume_root(item.path())
+    }
+    fn limits(&self, item: Recycled) -> (u64, bool) {
+        bin_limits(item.path())
+    }
+    fn used(&self, item: Recycled) -> u64 {
+        crate::catalog::recycle_bin_bytes(&volume_root(item.path())).unwrap_or(0)
+    }
+}
+
+/// A sandbox target: real limits, but the bin's current contents are not counted.
+struct SandboxBin;
+
+impl BinProbe for SandboxBin {
+    fn volume(&self, item: Recycled) -> PathBuf {
+        volume_root(item.path())
+    }
+    fn limits(&self, item: Recycled) -> (u64, bool) {
+        bin_limits(item.path())
+    }
+    fn used(&self, _: Recycled) -> u64 {
+        0
+    }
+}
+
+/// Mount root of the volume holding `p` (`D:\`, or a folder a volume is mounted on).
+fn volume_root(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+        let pw: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut mount = vec![0u16; 512];
+        if unsafe { GetVolumePathNameW(pw.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } != 0 {
+            let n = mount.iter().position(|&c| c == 0).unwrap_or(0);
+            if n > 0 {
+                return PathBuf::from(String::from_utf16_lossy(&mount[..n]));
+            }
+        }
+    }
+    p.ancestors().last().unwrap_or(p).to_path_buf()
+}
+
 /// Move paths to the Recycle Bin, each one guarded and capacity-checked. Never deletes permanently.
 pub fn recycle(paths: &[PathBuf], target: &Roots, app_data: &Path) -> Outcome {
+    if target.sandbox { recycle_with(paths, target, app_data, &SandboxBin) } else { recycle_with(paths, target, app_data, &SystemBin) }
+}
+
+/// [`recycle`] with the Recycle Bin facts coming from `bin`.
+pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dyn BinProbe) -> Outcome {
     let mut out = Outcome { recycled: Vec::new(), skipped: Vec::new() };
-    let initial_bin = if target.sandbox { 0 } else { crate::catalog::recycle_bin_bytes(&target.drive).unwrap_or(0) };
+    let initial_bin = bin.used(Recycled(&target.drive));
     let mut batch_bytes = 0u64;
     for p in paths {
         if !p.exists() && std::fs::symlink_metadata(p).is_err() {
@@ -86,7 +160,7 @@ pub fn recycle(paths: &[PathBuf], target: &Roots, app_data: &Path) -> Outcome {
             continue;
         }
         let size = size_on_disk(p);
-        let (max, nuke) = bin_limits(p);
+        let (max, nuke) = bin.limits(Recycled(p));
         if nuke {
             out.skipped.push(Skipped { name: name_of(p), reason: "这块磁盘的回收站设成了「不移入回收站，直接删除」，为防止找不回，没有处理".into() });
             continue;
@@ -95,7 +169,7 @@ pub fn recycle(paths: &[PathBuf], target: &Roots, app_data: &Path) -> Outcome {
             out.skipped.push(Skipped { name: name_of(p), reason: format!("有 {:.1} GB，超过回收站上限 {:.1} GB，Windows 会直接永久删除，所以没有处理", size as f64 / 1073741824.0, max as f64 / 1073741824.0) });
             continue;
         }
-        if !target.sandbox && initial_bin.saturating_add(batch_bytes).saturating_add(size) > max {
+        if initial_bin.saturating_add(batch_bytes).saturating_add(size) > max {
             out.skipped.push(Skipped {
                 name: name_of(p),
                 reason: format!(
@@ -207,6 +281,86 @@ pub fn empty_bin(target: &Roots) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::sandbox;
+
+    /// Two fake volumes inside one sandbox: `src` stands for the source drive (and is where
+    /// `target.drive` points, as during a migration), `dst` for the drive the item lies on.
+    struct TwoVolumes {
+        dst: PathBuf,
+        src_used: u64,
+        src_max: u64,
+        dst_used: u64,
+        dst_max: u64,
+        asked: std::cell::RefCell<Vec<PathBuf>>,
+    }
+
+    impl TwoVolumes {
+        fn on_dst(&self, item: Recycled) -> bool {
+            item.path().starts_with(&self.dst)
+        }
+    }
+
+    impl BinProbe for TwoVolumes {
+        fn volume(&self, item: Recycled) -> PathBuf {
+            if self.on_dst(item) { PathBuf::from("T:\\") } else { PathBuf::from("S:\\") }
+        }
+        fn limits(&self, item: Recycled) -> (u64, bool) {
+            (if self.on_dst(item) { self.dst_max } else { self.src_max }, false)
+        }
+        fn used(&self, item: Recycled) -> u64 {
+            self.asked.borrow_mut().push(item.path().to_path_buf());
+            if self.on_dst(item) { self.dst_used } else { self.src_used }
+        }
+    }
+
+    /// sandbox root with an old copy (`n` files of `len` bytes) on the "target volume"
+    fn old_copies(n: usize, len: usize) -> (tempfile::TempDir, Roots, PathBuf, Vec<PathBuf>) {
+        let dir = crate::testutil::tmp();
+        let root = dir.path().join("sb");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let files: Vec<PathBuf> = (0..n).map(|i| {
+            let f = dst.join(format!("old{i}.bin"));
+            std::fs::write(&f, vec![7u8; len]).unwrap();
+            f
+        }).collect();
+        (dir, Roots::for_sandbox(&root), dst, files)
+    }
+
+    fn put_back(o: &Outcome) {
+        let back: Vec<PathBuf> = o.recycled.iter().map(|x| x.0.clone()).collect();
+        if !back.is_empty() {
+            restore(&back).unwrap();
+        }
+    }
+
+    #[test]
+    fn usage_comes_from_the_items_volume_when_the_source_bin_is_full() {
+        // source bin holds far more than the target bin's limit; the target bin has room for one
+        let (dir, r, dst, files) = old_copies(2, 15);
+        let bin = TwoVolumes { dst: dst.clone(), src_used: 1_000_000, src_max: u64::MAX / 2, dst_used: 980, dst_max: 1000, asked: Default::default() };
+        let o = recycle_with(&files, &r, &dir.path().join("appdata"), &bin);
+        put_back(&o);
+        assert_eq!(o.recycled.len(), 1, "980 + 15 fits the target bin: {:?}", o.skipped.iter().map(|s| &s.reason).collect::<Vec<_>>());
+        assert_eq!(o.recycled[0].0, files[0]);
+        assert_eq!(o.skipped.len(), 1, "980 + 15 + 15 does not fit");
+        assert!(o.skipped[0].reason.contains("回收站现有"), "{}", o.skipped[0].reason);
+        assert!(bin.asked.borrow().iter().all(|p| p.starts_with(&dst)), "bin usage asked for {:?}, not for the item's volume", bin.asked.borrow());
+    }
+
+    #[test]
+    fn usage_comes_from_the_items_volume_when_the_target_bin_is_full() {
+        // source bin is empty, the target bin is almost at its limit
+        let (dir, r, dst, files) = old_copies(1, 10);
+        let bin = TwoVolumes { dst: dst.clone(), src_used: 0, src_max: u64::MAX / 2, dst_used: 995, dst_max: 1000, asked: Default::default() };
+        let o = recycle_with(&files, &r, &dir.path().join("appdata"), &bin);
+        put_back(&o);
+        assert!(o.recycled.is_empty(), "995 + 10 is over the target bin's 1000");
+        assert_eq!(o.skipped.len(), 1);
+        assert!(o.skipped[0].reason.contains("回收站现有"), "{}", o.skipped[0].reason);
+        assert!(files[0].exists());
+        assert!(bin.asked.borrow().iter().all(|p| p.starts_with(&dst)), "bin usage asked for {:?}, not for the item's volume", bin.asked.borrow());
+    }
 
     #[test]
     fn recycle_then_restore_in_the_sandbox() {
