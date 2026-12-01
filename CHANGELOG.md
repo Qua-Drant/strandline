@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 — 2026-12-01
+
+### Fixed
+- Cross-drive moves: temporary files are now owned by the move that created them; a user's existing `.part` file is no longer deleted or overwritten (#1).
+- Migration and resume integrity: copies and resumed copies are verified by content, the switch-over step re-checks the source exclusively before replacing it, and when the Recycle Bin refuses a file the original is put back safely (#2).
+
 ## 0.1.1 — 2026-11-28
 
 ### Fixed
