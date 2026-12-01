@@ -6,7 +6,10 @@
 //!    file), fsync, read the copy back and compare hashes, check the source's size and modification
 //!    time did not change while it was read, then rename into place and record the file in a journal
 //!    next to the target — an interrupted run resumes from the journal, but trusts an entry only
-//!    if both the source and the copy still hash to the recorded value
+//!    if both the source and the copy still hash to the recorded value. The journal is replaced
+//!    atomically (written to a temporary file of its own, fsynced, renamed over the old one), and
+//!    its keys must be plain relative paths (`RelKey`): a journal that is cut short, not JSON, or
+//!    names anything else is treated as damaged and never turned into paths
 //! 3. optionally re-read every copied file once more
 //! 4. rename the source to `<name>.strandline-old`, re-hash every file in it while it is locked
 //!    against writers and compare with the copy (nothing added, nothing missing), create a
@@ -86,17 +89,118 @@ pub struct Probes<'a> {
     pub running: &'a (dyn Fn(&[String]) -> bool + Sync),
 }
 
+mod key {
+    use serde::{Deserialize, Deserializer, Serialize};
+    use std::fmt;
+    use std::path::{Component, Path, PathBuf};
+
+    /// A file's path relative to the folder being migrated, as the journal records it: one or more
+    /// plain names (`Component::Normal`) and nothing else — no `..`, `.`, root, drive or `\\?\`
+    /// prefix, no empty key. The field is private to this module, so every `RelKey` went through
+    /// `parse` (also when read from the journal), and `under` is the only way to make a path of one.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(transparent)]
+    pub struct RelKey(String);
+
+    impl RelKey {
+        pub fn parse(s: &str) -> Result<RelKey, String> {
+            // Windows drops trailing dots and spaces from a name (`.. ` would mean `..`), and `:`
+            // names a drive or a stream: refuse them, no file the walk finds can have them anyway
+            let plain = |c: Component| matches!(c, Component::Normal(n)
+                if !n.is_empty() && !n.to_string_lossy().ends_with(['.', ' ']) && !n.to_string_lossy().contains(':'));
+            let p = Path::new(s);
+            if s.is_empty() || s.contains('\0') || p.components().next().is_none() || !p.components().all(plain) {
+                return Err(format!("{s:?} 不是新位置里面的相对路径"));
+            }
+            Ok(RelKey(s.to_string()))
+        }
+
+        /// The key of `file`, which lies under `root`.
+        pub fn of(file: &Path, root: &Path) -> Result<RelKey, String> {
+            let rel = file.strip_prefix(root).map_err(|e| format!("{}：{e}", file.display()))?;
+            RelKey::parse(&rel.to_string_lossy())
+        }
+
+        /// This key as a path under `root`.
+        pub fn under(&self, root: &Path) -> PathBuf {
+            root.join(&self.0)
+        }
+    }
+
+    impl fmt::Display for RelKey {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for RelKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            RelKey::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        }
+    }
+}
+use key::RelKey;
+
 #[derive(Default, Serialize, Deserialize)]
 struct Journal {
     src: String,
     dst: String,
     /// relative path → (size, hash hex)
-    done: BTreeMap<String, (u64, String)>,
+    done: BTreeMap<RelKey, (u64, String)>,
 }
 
 pub fn journal_path(dst: &Path) -> PathBuf {
     let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     dst.with_file_name(format!(".{name}.strandline-migrate.json"))
+}
+
+/// The journal at `path`: `Ok(None)` if there is none, `Err` if it exists but is damaged (cannot be
+/// read, cut short, not JSON, or a key that is not a plain relative path). A damaged journal is
+/// never used: its keys never become paths. The only way the journal is read.
+fn load_journal(path: &Path) -> Result<Option<Journal>, String> {
+    match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| e.to_string()),
+    }
+}
+
+/// Points where a test can make `write_journal` fail.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FailAt {
+    MidWrite,
+    BeforeRename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AT: std::cell::Cell<Option<FailAt>> = const { std::cell::Cell::new(None) };
+}
+
+fn fail_point(at: FailAt) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get()) == Some(at) {
+        return Err(std::io::Error::other(format!("injected failure: {at:?}")));
+    }
+    let _ = at;
+    Ok(())
+}
+
+/// Replace the journal at `path` atomically: write a temporary file of its own next to it
+/// (`OwnTemp`, `create_new`), fsync it, rename it over the old journal. A failure at any point
+/// leaves the previous journal whole and removes the temporary file. The only way the journal
+/// is written.
+fn write_journal(path: &Path, j: &Journal) -> Result<(), String> {
+    let bytes = serde_json::to_vec(j).map_err(|e| e.to_string())?;
+    let mut part = OwnTemp::create(path)?;
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+    part.file().write_all(head)
+        .and_then(|_| fail_point(FailAt::MidWrite))
+        .and_then(|_| part.file().write_all(tail))
+        .and_then(|_| part.file().sync_all())
+        .and_then(|_| fail_point(FailAt::BeforeRename))
+        .and_then(|_| part.place(path))
+        .map_err(|e| format!("写不了迁移日志 {}：{e}", path.display()))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -190,12 +294,12 @@ fn still_copied(src: &Path, out: &Path, want: &str) -> Option<Stamp> {
 /// At the switch, every file under `root` (the renamed source) must hold exactly the bytes that
 /// were copied: read each one again while it is locked against writers and compare hashes.
 /// Nothing new may have appeared and nothing may be missing.
-fn same_as_copy(root: &Path, copied: &BTreeMap<String, Stamp>, hashes: &BTreeMap<String, (u64, String)>, cancel: &AtomicBool, mut on_file: impl FnMut(usize)) -> Result<(), String> {
+fn same_as_copy(root: &Path, copied: &BTreeMap<RelKey, Stamp>, hashes: &BTreeMap<RelKey, (u64, String)>, cancel: &AtomicBool, mut on_file: impl FnMut(usize)) -> Result<(), String> {
     let mut seen = 0;
     for e in jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten().filter(|e| e.file_type.is_file()) {
         if cancel.load(Ordering::Relaxed) { return Err("已停止，原文件夹没动，新位置的副本保留".into()); }
         let p = e.path();
-        let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().to_string();
+        let rel = RelKey::of(&p, root)?;
         let changed = || format!("{rel} 在复制之后有改动（或是新加的），原文件夹没动，重试会复制最新的内容");
         let (Some(st), Some((_, want))) = (copied.get(&rel), hashes.get(&rel)) else { return Err(changed()) };
         let got = hash_file_locked(&p).map_err(|e| match e.raw_os_error() {
@@ -248,7 +352,8 @@ impl OwnTemp {
 
     fn place(mut self, dst: &Path) -> std::io::Result<()> {
         self.close();
-        fs::rename(&self.path, dst)?;
+        // antivirus or the indexer may briefly hold the file being replaced (the journal)
+        rename_retry(&self.path, dst)?;
         self.placed = true;
         Ok(())
     }
@@ -352,11 +457,15 @@ pub fn preflight(job: &Job, target: &Roots, app_data: &Path, probes: &Probes) ->
             total += e.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
-    let journal: Journal = fs::read(journal_path(dst)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let already: u64 = journal.done.values().map(|v| v.0).sum();
+    let loaded = load_journal(&journal_path(dst));
+    let journal = loaded.as_ref().ok().and_then(Option::as_ref);
+    let already: u64 = journal.map(|j| j.done.values().map(|v| v.0).sum()).unwrap_or(0);
     // a journal for this same source means an interrupted run we can resume
-    let resumable = journal_path(dst).exists() && Path::new(&journal.src) == src.as_path();
+    let resumable = journal.is_some_and(|j| Path::new(&j.src) == src.as_path());
     if dst.exists() && fs::read_dir(dst).map(|mut d| d.next().is_some()).unwrap_or(false) && !resumable {
+        if let Err(e) = &loaded {
+            return Err(format!("迁移日志 {} 已损坏（{e}），不能据此续传。{} 里已有内容，没有动它，原文件夹也没动", journal_path(dst).display(), dst.display()));
+        }
         return Err(format!("{} 已经存在且不是空文件夹", dst.display()));
     }
     let need = total.saturating_sub(already) + total / 100 + (256 << 20);
@@ -372,12 +481,13 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     let total = preflight(job, target, app_data, probes)?.max(1);
     let (src, dst) = (&job.src, &job.dst);
     let jpath = journal_path(dst);
-    let mut journal: Journal = fs::read(&jpath).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // preflight refuses a damaged journal unless the target is empty: then this run starts over
+    let mut journal = load_journal(&jpath).ok().flatten().unwrap_or_default();
     journal.src = src.to_string_lossy().to_string();
     journal.dst = dst.to_string_lossy().to_string();
     fs::create_dir_all(dst).map_err(|e| format!("建不了目标文件夹：{e}"))?;
     // write the journal before anything else lands in the target, so any interruption is resumable
-    let _ = fs::write(&jpath, serde_json::to_vec(&journal).unwrap_or_default());
+    write_journal(&jpath, &journal)?;
 
     let wait_if_running = |pct: f64, emit: &mut dyn FnMut(Event)| -> Result<(), String> {
         let mut announced = false;
@@ -405,32 +515,33 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     let mut done_bytes: u64 = 0;
     let mut last_emit = Instant::now();
     let mut last_check = Instant::now();
-    let save = |j: &Journal| { let _ = fs::write(&jpath, serde_json::to_vec(j).unwrap_or_default()); };
+    let save = |j: &Journal| write_journal(&jpath, j);
 
+    let rels: Vec<RelKey> = files.iter()
+        .map(|f| RelKey::of(f, src).map_err(|e| format!("{} 的名字没法记进迁移日志（{e}），原文件夹没动", f.display())))
+        .collect::<Result<_, _>>()?;
     // a file an earlier run copied but that is no longer in the source (removed, or renamed) must
     // not reach the new folder: the junction would bring it back. Its copy goes to the Recycle Bin
-    let current: std::collections::BTreeSet<String> = files.iter()
-        .filter_map(|f| f.strip_prefix(src).ok()).map(|p| p.to_string_lossy().to_string()).collect();
-    let gone: Vec<String> = journal.done.keys().filter(|rel| !current.contains(*rel)).cloned().collect();
+    let current: std::collections::BTreeSet<&RelKey> = rels.iter().collect();
+    let gone: Vec<RelKey> = journal.done.keys().filter(|rel| !current.contains(rel)).cloned().collect();
     if !gone.is_empty() {
-        let copies: Vec<PathBuf> = gone.iter().map(|rel| dst.join(rel)).collect();
+        let copies: Vec<PathBuf> = gone.iter().map(|rel| rel.under(dst)).collect();
         if let Some(s) = recycle::recycle(&copies, target, app_data).skipped.first() {
             return Err(format!("{} 已经不在原文件夹里，但新位置还有它之前的副本，没能移进回收站（{}）。原文件夹没动", s.name, s.reason));
         }
         for rel in gone { journal.done.remove(&rel); }
-        save(&journal);
+        save(&journal)?;
     }
 
     // empty folders too
     for e in jwalk::WalkDir::new(src).follow_links(false).skip_hidden(false).into_iter().flatten().filter(|e| e.file_type.is_dir()) {
-        let rel = e.path().strip_prefix(src).map(|p| p.to_path_buf()).unwrap_or_default();
-        let _ = fs::create_dir_all(dst.join(rel));
+        let sub = e.path().strip_prefix(src).map(|p| p.to_path_buf()).unwrap_or_default();
+        let _ = fs::create_dir_all(dst.join(sub));
     }
     // what each source file looked like when it was copied (or re-checked), for the switch
-    let mut copied: BTreeMap<String, Stamp> = BTreeMap::new();
-    for f in &files {
-        let rel = f.strip_prefix(src).map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        let out = dst.join(&rel);
+    let mut copied: BTreeMap<RelKey, Stamp> = BTreeMap::new();
+    for (f, rel) in files.iter().zip(rels) {
+        let out = rel.under(dst);
         if let Some((_, h)) = journal.done.get(&rel) {
             if ctl.cancel.load(Ordering::Relaxed) { return Err("已停止".into()); }
             if let Some(st) = still_copied(f, &out, h) {
@@ -444,7 +555,7 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             }
             // the source or the copy changed since the earlier run: copy it again
             journal.done.remove(&rel);
-            save(&journal);
+            save(&journal)?;
         }
         if last_check.elapsed() > Duration::from_secs(2) {
             last_check = Instant::now();
@@ -459,18 +570,18 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
                 last_emit = Instant::now();
                 emit(Event::Progress((base + read) as f64 / total as f64 * 90.0));
             }
-        }).inspect_err(|_| save(&journal))?;
+        }).inspect_err(|_| { let _ = save(&journal); })?;
         done_bytes += st.len;
         journal.done.insert(rel.clone(), (st.len, hash));
         copied.insert(rel, st);
-        save(&journal);
+        save(&journal)?;
     }
     emit(Event::Progress(90.0));
 
     if job.verify {
         for (i, (rel, (_, h))) in journal.done.iter().enumerate() {
             if ctl.cancel.load(Ordering::Relaxed) { return Err("已停止".into()); }
-            let got = hash_file(&dst.join(rel)).map_err(|e| format!("复查 {rel} 失败：{e}"))?;
+            let got = hash_file(&rel.under(dst)).map_err(|e| format!("复查 {rel} 失败：{e}"))?;
             if hex(&got) != *h {
                 return Err(format!("复查发现 {rel} 和原件不一致，原文件夹没动"));
             }
@@ -516,7 +627,7 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
             // prove the data is reachable through the old path
             let probe = journal.done.keys().next().cloned();
             match probe {
-                Some(rel) if !src.join(&rel).exists() => Err("通过原路径读不到文件".to_string()),
+                Some(rel) if !rel.under(src).exists() => Err("通过原路径读不到文件".to_string()),
                 _ => Ok(()),
             }
         });
@@ -694,10 +805,10 @@ mod tests {
             let out = j.dst.join(&rel);
             fs::create_dir_all(out.parent().unwrap()).unwrap();
             fs::copy(j.src.join(&rel), &out).unwrap();
-            journal.done.insert(rel.clone(), (fs::metadata(&out).unwrap().len(), hex(&hash_file(&out).unwrap())));
+            journal.done.insert(RelKey::parse(&rel).unwrap(), (fs::metadata(&out).unwrap().len(), hex(&hash_file(&out).unwrap())));
         }
         fs::write(journal_path(&j.dst), serde_json::to_vec(&journal).unwrap()).unwrap();
-        journal.done.into_keys().collect()
+        journal.done.into_keys().map(|k| k.to_string()).collect()
     }
 
     /// Change every byte of `p` but keep its length; optionally keep its modification time too,
@@ -1047,7 +1158,7 @@ mod tests {
     #[test]
     fn copy_modules_never_truncate_existing_files() {
         for (module, text) in [("migrate.rs", include_str!("migrate.rs")), ("rules.rs", include_str!("rules.rs"))] {
-            let code = text.split("#[cfg(test)]").next().unwrap();
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
             for banned in ["File::create", "truncate(true)", "fs::copy("] {
                 assert!(!code.contains(banned), "{module} uses {banned}: create temporary files with OwnTemp (create_new) instead");
             }
@@ -1066,13 +1177,194 @@ mod tests {
         let n = AtomicUsize::new(0);
         run(&j, &r, &app, &ctl, &probes, |e| { if matches!(e, Event::Progress(_)) && n.fetch_add(1, Ordering::Relaxed) == 2 { ctl.cancel.store(true, Ordering::Relaxed); } }).unwrap_err();
         let journal: Journal = serde_json::from_slice(&fs::read(journal_path(&j.dst)).unwrap()).unwrap();
-        let planted: Vec<PathBuf> = before.keys().filter(|k| !journal.done.contains_key(*k))
+        let planted: Vec<PathBuf> = before.keys().filter(|k| !journal.done.contains_key(&RelKey::parse(k).unwrap()))
             .map(|k| { let p = j.dst.join(format!("{k}.part")); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(&p, USERS).unwrap(); p }).collect();
         assert!(!planted.is_empty());
         run(&j, &r, &app, &Control::default(), &probes, |_| {}).unwrap();
         for p in &planted { assert!(fs::read(p).ok().as_deref() == Some(USERS), "existing file changed or gone: {}", p.display()); }
         let copied: BTreeMap<String, String> = tree_hashes(&j.dst).into_iter().filter(|(k, _)| !k.ends_with(".part")).collect();
         assert_eq!(copied, before);
+    }
+
+    type Entry = (String, Option<(u64, Option<SystemTime>, String)>);
+
+    /// Every file under `root` except those under `skip`: (path, size, modified, hash — of files up
+    /// to 1 MiB, the sentinels and the journal among them), and the folders. Equal snapshots mean
+    /// nothing was written, created, moved or removed there.
+    fn snapshot_outside(root: &Path, skip: &Path) -> Vec<Entry> {
+        let mut v: Vec<_> = jwalk::WalkDir::new(root).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten()
+            .filter(|e| !is_within(&e.path(), skip))
+            .map(|e| {
+                let p = e.path();
+                let file = e.file_type.is_file().then(|| {
+                    let m = fs::metadata(&p).unwrap();
+                    (m.len(), m.modified().ok(), if m.len() <= 1 << 20 { hex(&hash_file(&p).unwrap()) } else { String::new() })
+                });
+                (p.to_string_lossy().to_string(), file)
+            }).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// The journal sits next to the target and is read back as data: a key that is not a plain
+    /// relative path (`..`, absolute, a drive prefix, a root, `.`, empty) must never become a path.
+    /// The run fails as for any damaged journal, and nothing outside the target is touched — the
+    /// sentinel files the forged keys point at, the source, the journal itself.
+    #[test]
+    fn a_forged_journal_key_fails_safe_and_touches_nothing_outside_the_target() {
+        let mut failures = Vec::new();
+        for case in ["parent", "parent backslash", "nested parent", "absolute", "verbatim", "drive prefix", "root", "root slash", "dot", "empty"] {
+            let (dir, r, app) = setup();
+            let j = job(&r);
+            interrupt_after(&j, |rel| rel.contains("real"));
+            // sentinels just outside the target
+            let beside = j.dst.parent().unwrap().join("sentinel.txt");
+            fs::write(&beside, b"outside the target, beside it").unwrap();
+            let abs = r.drive.join("abs-sentinel.txt");
+            fs::write(&abs, b"outside the target, elsewhere").unwrap();
+            let abs_s = abs.to_string_lossy().to_string();
+            let key = match case {
+                "parent" => "../sentinel.txt".to_string(),
+                "parent backslash" => r"..\sentinel.txt".to_string(),
+                "nested parent" => "blobs/../../sentinel.txt".to_string(),
+                "absolute" => abs_s.clone(),
+                "verbatim" => format!(r"\?\{abs_s}"),
+                "drive prefix" => format!("{}sentinel.txt", &abs_s[..2]),
+                "root" => r"\sentinel.txt".to_string(),
+                "root slash" => "/".to_string(),
+                "dot" => ".".to_string(),
+                _ => String::new(),
+            };
+            let jp = journal_path(&j.dst);
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&jp).unwrap()).unwrap();
+            v["done"][key.as_str()] = serde_json::json!([29, hex(&hash_file(&beside).unwrap())]);
+            fs::write(&jp, serde_json::to_vec(&v).unwrap()).unwrap();
+
+            let before = snapshot_outside(dir.path(), &j.dst);
+            let res = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {});
+            let after = snapshot_outside(dir.path(), &j.dst);
+            match &res {
+                Err(e) if e.contains("迁移日志") && e.contains("损坏") => {}
+                other => failures.push(format!("{case} ({key:?}): expected a damaged-journal failure, got {other:?}")),
+            }
+            if before != after {
+                let gone: Vec<_> = before.iter().filter(|x| !after.contains(x)).map(|x| &x.0).collect();
+                let new: Vec<_> = after.iter().filter(|x| !before.contains(x)).map(|x| &x.0).collect();
+                failures.push(format!("{case} ({key:?}): outside the target changed; before-only {gone:?}, after-only {new:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// A journal write that fails part-way must leave the previous journal whole and parseable, and
+    /// no temporary file next to it. The failure is a real I/O error with no hook in the code under
+    /// test: another handle locks the journal from just past its current end, so reading it still
+    /// works, but rewriting it in place once it grows (after the last file is copied) truncates it and
+    /// then fails to write the new content.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_write_that_fails_part_way_leaves_the_old_journal_whole() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        let last = "blobs/real5";
+        let keys = interrupt_after(&j, |rel| Path::new(rel) != Path::new(last));
+        let jp = journal_path(&j.dst);
+        let old_len = fs::metadata(&jp).unwrap().len();
+        let beside = crate::testutil::names(jp.parent().unwrap());
+        let ctl = Control::default();
+        {
+            let lock = File::open(&jp).unwrap();
+            crate::testutil::lock_from(&lock, old_len + 40);
+            // stop at the next check once the last file has been copied (and the journal saved)
+            let stop = |_: &[String]| { let copied = j.dst.join(last).exists(); if copied { ctl.cancel.store(true, Ordering::Relaxed); } copied };
+            let probes = Probes { free_bytes: &|_| u64::MAX, running: &stop };
+            let res = run(&j, &r, &app, &ctl, &probes, |_| {});
+            assert!(res.is_err(), "{res:?}");
+        }
+        let now = fs::read(&jp).unwrap();
+        let parsed = serde_json::from_slice::<serde_json::Value>(&now);
+        let done: Vec<String> = parsed.as_ref().ok().and_then(|v| v["done"].as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        assert!(parsed.is_ok() && keys.iter().all(|k| done.contains(k)), "journal damaged: {} bytes ({old_len} before): {:?}", now.len(), String::from_utf8_lossy(&now));
+        assert_eq!(crate::testutil::names(jp.parent().unwrap()), beside, "no temporary file left next to the journal");
+    }
+
+    /// Writing the journal fails part-way (after half of it, or after the fsync and before the
+    /// rename): the previous journal stays byte for byte, and no temporary file is left beside it.
+    #[test]
+    fn a_failed_journal_write_keeps_the_old_journal_and_leaves_no_temp_file() {
+        let dir = crate::testutil::tmp();
+        let jp = journal_path(&dir.path().join("models"));
+        let old = Journal { src: "a".into(), dst: "b".into(), done: [(RelKey::parse("x/y").unwrap(), (1, "00".into()))].into() };
+        write_journal(&jp, &old).unwrap();
+        let old_bytes = fs::read(&jp).unwrap();
+        let beside = crate::testutil::names(dir.path());
+        assert_eq!(beside, [".models.strandline-migrate.json"]);
+        let new = Journal { src: "a".into(), dst: "b".into(), done: [(RelKey::parse("z").unwrap(), (2, "11".into()))].into() };
+        for at in [FailAt::MidWrite, FailAt::BeforeRename] {
+            FAIL_AT.with(|f| f.set(Some(at)));
+            let res = write_journal(&jp, &new);
+            FAIL_AT.with(|f| f.set(None));
+            assert!(res.as_ref().is_err_and(|e| e.contains("injected failure")), "{at:?}: {res:?}");
+            assert_eq!(fs::read(&jp).unwrap(), old_bytes, "{at:?}: the old journal is whole");
+            assert_eq!(crate::testutil::names(dir.path()), beside, "{at:?}: no temporary file left");
+        }
+        // a taken temp name is never reused or removed, and the write still lands
+        fs::write(dir.path().join(".models.strandline-migrate.json.part"), USERS).unwrap();
+        write_journal(&jp, &new).unwrap();
+        assert_eq!(load_journal(&jp).unwrap().unwrap().done.keys().map(|k| k.to_string()).collect::<Vec<_>>(), ["z"]);
+        assert_eq!(fs::read(dir.path().join(".models.strandline-migrate.json.part")).unwrap(), USERS);
+        assert_eq!(crate::testutil::names(dir.path()), [".models.strandline-migrate.json", ".models.strandline-migrate.json.part"]);
+    }
+
+    #[test]
+    fn journal_keys_are_plain_relative_paths() {
+        for ok in ["a", "blobs/real0", r"blobs\sha256-6a", "manifests/qwen2/latest", "a b", ".hidden", "..x", "x..y"] {
+            assert!(RelKey::parse(ok).is_ok(), "{ok:?} refused");
+        }
+        for bad in ["", ".", "./", "..", "../x", r"..\x", "a/../../x", "a/..", "/", r"\", r"\x", "/x", "C:", "C:x", r"C:\x", r"\?\C:\x", r"\server\share\x", "a:b", "x.", "x ", ".. ", "a\0b"] {
+            assert!(RelKey::parse(bad).is_err(), "{bad:?} accepted");
+        }
+        // a journal holding one is damaged as a whole, never partly used
+        let dir = crate::testutil::tmp();
+        let jp = dir.path().join("j.json");
+        fs::write(&jp, br#"{"src":"a","dst":"b","done":{"ok":[1,"00"],"../x":[1,"00"]}}"#).unwrap();
+        assert!(load_journal(&jp).is_err());
+        fs::write(&jp, br#"{"src":"a","dst":"b","done":{"ok":[1,"00"]"#).unwrap();
+        assert!(load_journal(&jp).is_err(), "cut short");
+        assert!(load_journal(&dir.path().join("none.json")).unwrap().is_none());
+    }
+
+    /// Regression guard for the journal (what it stops is spelled out per check):
+    /// - the journal is read only by `load_journal` and written only by `write_journal` (no
+    ///   `fs::write`, `fs::read` or JSON (de)serialising anywhere else in the module), so every write
+    ///   is the atomic temp-file-and-rename one and every read validates the keys;
+    /// - `Journal::done` is keyed by `RelKey`, whose field is private to its own module, which is
+    ///   built only by `RelKey::parse` (deserialising included) and has no `AsRef<Path>`/`Deref`/
+    ///   `Borrow`: a key cannot be joined to a folder except through `RelKey::under`.
+    #[test]
+    fn journal_access_goes_through_the_checked_functions() {
+        let text = include_str!("migrate.rs");
+        let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = |sig: &str| {
+            let start = code.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+            &code[start..start + code[start..].find("\n}\n").unwrap()]
+        };
+        assert!(!code.contains("fs::write("), "write the journal with write_journal (atomic), not fs::write");
+        for (needle, owner) in [("fs::read(", "fn load_journal("), ("serde_json::from_slice", "fn load_journal("), ("serde_json::to_vec", "fn write_journal(")] {
+            assert_eq!(code.matches(needle).count(), 1, "{needle} outside {owner}");
+            assert!(body(owner).contains(needle), "{needle} outside {owner}");
+        }
+        assert!(body("fn write_journal(").contains("OwnTemp::create(") && body("fn write_journal(").contains(".place(path)"));
+        assert!(body("struct Journal").contains("done: BTreeMap<RelKey,"), "journal keys must be RelKey");
+        let key = body("mod key {");
+        assert!(key.contains("pub struct RelKey(String);"), "RelKey's field must stay private");
+        assert_eq!(code.matches("RelKey(").count(), 2, "RelKey is built only in RelKey::parse");
+        assert!(key.contains("Ok(RelKey(s.to_string()))"));
+        assert!(!key.lines().any(|l| l.contains("derive(") && l.contains("Deserialize")), "RelKey must deserialize through parse");
+        assert!(key.contains("RelKey::parse(&String::deserialize(d)?)"));
+        for leak in ["AsRef", "Deref", "Borrow", "impl From"] {
+            assert!(!key.contains(leak), "RelKey must not turn into a path except through under ({leak})");
+        }
     }
 
     #[test]
