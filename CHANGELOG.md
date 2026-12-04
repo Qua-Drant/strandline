@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 — 2026-12-04
+
+### Fixed
+- Recycle Bin limit: the space already used in the Recycle Bin is now checked on the volume of each recycled path, not on the drive passed in by the caller. Resumed migrations no longer fail for no reason, or overfill the target drive's Recycle Bin (#4).
+- Migration journal: keys in `.strandline-migrate.json` are validated before use, so a malformed or tampered journal can no longer point recycling outside the target folder; the journal is written to a temporary file and atomically replaced (#5).
+
+### Security
+- Tauri upgraded to 2.13.0, which moves the Linux GTK stack to `glib` 0.22 and updates `cookie` to 0.18.3, closing the `glib` and `cookie` security alerts (#6).
+
 ## 0.1.2 — 2026-12-01
 
 ### Fixed

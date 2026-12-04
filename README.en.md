@@ -95,7 +95,7 @@ npm run dev        # http://localhost:5173, runs in the browser with mock data
 > The installer is not code-signed yet, so Windows may warn about an unknown publisher. Compare its hash with `SHA256SUMS.txt` from the release before running it:
 >
 > ```powershell
-> Get-FileHash .\Strandline_v0.1.2_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Strandline_v0.1.3_x64-setup.exe -Algorithm SHA256
 > ```
 
 Want to try cleaning and migration without touching real files? Use the sandbox:
