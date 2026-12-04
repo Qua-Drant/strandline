@@ -190,4 +190,40 @@ mod tests {
         assert_eq!(s.data.settings.scan_root, "X:\\sandbox");
         assert_eq!(s.free_days_ago("C", 0), Some(42.0));
     }
+
+    /// Every file in `dir` that holds exactly `bytes`.
+    fn holding(dir: &Path, bytes: &[u8]) -> Vec<String> {
+        crate::testutil::names(dir).into_iter().filter(|n| fs::read(dir.join(n)).ok().as_deref() == Some(bytes)).collect()
+    }
+
+    /// A damaged settings file (cut short by a power cut, emptied, not JSON) is never silently
+    /// replaced by defaults: its bytes are kept, and the problem is reported.
+    #[test]
+    fn a_damaged_settings_file_is_kept_and_reported() {
+        for (name, bytes) in [("cut short", &br#"{"settings":{"scanRoot":"X:\\a"},"rules":[{"id":"#[..]), ("empty", &b""[..]), ("not json", &b"\x00\x00\x00\x00"[..])] {
+            let dir = crate::testutil::tmp();
+            let file = dir.path().join("strandline.json");
+            fs::write(&file, bytes).unwrap();
+            let mut s = Store::open(dir.path().to_path_buf());
+            let problem = s.data.activity.iter().map(|e| format!("{} {}", e.title, e.detail)).find(|t| t.contains("损坏"))
+                .unwrap_or_else(|| panic!("{name}: not reported in the activity log"));
+            s.data.settings.scan_root = "Y:\\b".into();
+            s.save();
+            let kept = holding(dir.path(), bytes);
+            assert_eq!(kept.len(), 1, "{name}: the damaged file's bytes are kept (as {kept:?})");
+            assert!(problem.contains(&kept[0]), "{name}: the report names where they are: {problem}");
+        }
+    }
+
+    /// The settings file is replaced atomically and durably: written to a temporary file, flushed
+    /// to the disk (`sync_all`), then renamed over the old one.
+    #[test]
+    fn settings_writes_are_flushed_before_they_replace_the_file() {
+        let text = include_str!("store.rs");
+        let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let start = code.find("fn write_json").expect("write_json");
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let (sync, replace) = (body.find("sync_all()").expect("write_json must fsync the temporary file"), body.rfind("replace").or_else(|| body.rfind("rename")).unwrap());
+        assert!(sync < replace, "fsync before the rename");
+    }
 }

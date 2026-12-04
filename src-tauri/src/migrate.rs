@@ -1367,6 +1367,175 @@ mod tests {
         }
     }
 
+    // ---- hard kills: a child process runs the migration and aborts at a chosen point, as killing
+    // the app in Task Manager or a power cut would (no unwinding, no destructors, no cleanup)
+
+    const CRASH_ENV: &str = "STRANDLINE_TEST_CRASH";
+
+    /// Run the migration of `job(r)` in a child process (this test binary, running the ignored
+    /// test `crash_child`) that aborts at the first progress event in `from..to` — or, with
+    /// `on_part`, as soon as any temporary `.part` file of its own appears next to or inside the
+    /// target. Returns what the child printed.
+    fn crash_at(root: &Path, app: &Path, from: f64, to: f64, on_part: bool) -> String {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "migrate::tests::crash_child", "--nocapture", "--test-threads=1"])
+            .env(CRASH_ENV, format!("{}|{}|{from}|{to}|{on_part}", root.display(), app.display()))
+            .output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains("ABORT"), "the child should have aborted:\n{text}");
+        text
+    }
+
+    #[test]
+    #[ignore = "child process of the hard-kill tests (crash_at); does nothing on its own"]
+    fn crash_child() {
+        let Ok(spec) = std::env::var(CRASH_ENV) else { return };
+        let v: Vec<&str> = spec.split('|').collect();
+        let (root, app) = (PathBuf::from(v[0]), PathBuf::from(v[1]));
+        let (from, to): (f64, f64) = (v[2].parse().unwrap(), v[3].parse().unwrap());
+        let r = Roots::for_sandbox(&root);
+        let j = job(&r);
+        let abort = |why: String| {
+            println!("ABORT {why}");
+            std::io::stdout().flush().unwrap();
+            std::process::abort();
+        };
+        if v[4] == "true" {
+            let around = j.dst.parent().unwrap().to_path_buf();
+            let jp = journal_path(&j.dst);
+            std::thread::spawn(move || loop {
+                // once the run is resumable: the journal is in place
+                let part = jp.exists().then_some(()).and_then(|_| jwalk::WalkDir::new(&around).skip_hidden(false).into_iter().flatten()
+                    .find(|e| { let n = e.file_name().to_string_lossy(); n.ends_with(".part") && n != "theirs.part" }));
+                if let Some(p) = part { abort(format!("while {} exists", p.path().display())); }
+                std::thread::sleep(Duration::from_micros(200));
+            });
+        }
+        let res = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
+            if let Event::Progress(p) = e && p >= from && p < to { abort(format!("at {p:.2}")); }
+        });
+        panic!("finished without reaching the crash point: {res:?}");
+    }
+
+    /// The setup plus enough small files that the switch's content check reports progress (every
+    /// 16 files) while it runs, so a crash can land in it.
+    fn crash_setup() -> (tempfile::TempDir, Roots, PathBuf, BTreeMap<String, String>) {
+        let (d, r, app) = setup();
+        let j = job(&r);
+        for n in 0..20u8 { fs::write(j.src.join("blobs").join(format!("extra{n}")), [n; 64]).unwrap(); }
+        let before = tree_hashes(&j.src);
+        (d, r, app, before)
+    }
+
+    fn backup_of(j: &Job) -> PathBuf {
+        j.src.with_file_name("models.strandline-old")
+    }
+
+    /// Files under `dir` whose name ends in `.part`, anywhere below it.
+    fn parts_under(dir: &Path) -> Vec<PathBuf> {
+        jwalk::WalkDir::new(dir).skip_hidden(false).into_iter().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part")).map(|e| e.path()).collect()
+    }
+
+    /// Scenario C (Silas, 2026-12-04): killed while the switch re-checks the renamed original.
+    /// The original folder must come back to its path and the retry must finish the migration.
+    #[test]
+    fn f1_a_crash_during_the_switch_check_is_put_right_on_retry() {
+        let (d, r, app, before) = crash_setup();
+        let j = job(&r);
+        crash_at(&d.path().join("sb"), &app, 96.0001, 98.0, false);
+        assert!(backup_of(&j).is_dir(), "the crash landed after the rename");
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).expect("the retry puts the original back and finishes");
+        assert!(fin.linked && fin.recycled_backup.is_some());
+        assert_eq!(tree_hashes(&j.src), before, "the old path shows the original content");
+        assert_eq!(tree_hashes(&j.dst), before);
+        assert!(!backup_of(&j).exists(), "no orphaned backup left on disk");
+    }
+
+    /// Scenario C2: after the crash, the app recreated its folder at the old path and wrote a file
+    /// into it. The retry must neither recycle the verified copy nor touch either folder.
+    #[test]
+    fn f1_a_folder_an_app_recreated_after_the_crash_never_costs_the_copy() {
+        let (d, r, app, before) = crash_setup();
+        let j = job(&r);
+        crash_at(&d.path().join("sb"), &app, 96.0001, 98.0, false);
+        let fresh = j.src.join("blobs").join("new-by-app");
+        fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+        fs::write(&fresh, b"written by the app after the crash").unwrap();
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).expect_err("must not resume over the recreated folder");
+        assert!(err.contains(&backup_of(&j).display().to_string()), "the error says where the original is: {err}");
+        assert_eq!(tree_hashes(&backup_of(&j)), before, "the original is intact");
+        assert_eq!(tree_hashes(&j.dst), before, "every verified copy is still in the new location");
+        assert_eq!(fs::read(&fresh).unwrap(), b"written by the app after the crash", "the app's new file is untouched");
+        assert!(!is_reparse(&j.src));
+    }
+
+    /// The app recreated only empty folders at the old path: they are cleared and the original
+    /// comes back.
+    #[test]
+    fn f1_empty_folders_an_app_recreated_give_way_to_the_original() {
+        let (d, r, app, before) = crash_setup();
+        let j = job(&r);
+        crash_at(&d.path().join("sb"), &app, 96.0001, 98.0, false);
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        fs::create_dir_all(j.src.join("manifests")).unwrap();
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).expect("resumes with the original back in place");
+        assert_eq!(tree_hashes(&j.src), before);
+        assert_eq!(tree_hashes(&j.dst), before);
+    }
+
+    /// Whatever the reason, a source holding far fewer of the files the journal recorded is not the
+    /// folder that was being copied: refuse to resume rather than recycle the copies.
+    #[test]
+    fn f1_a_source_far_behind_its_journal_is_not_resumed() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        interrupt_after(&j, |_| true);
+        let copy = tree_hashes(&j.dst);
+        for i in 0..6u8 { fs::remove_file(real(&j, i)).unwrap(); }
+        let err = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).expect_err("refused");
+        assert!(err.contains("迁移日志"), "{err}");
+        assert_eq!(tree_hashes(&j.dst), copy, "no verified copy went to the Recycle Bin");
+        assert!(journal_path(&j.dst).exists());
+    }
+
+    /// Scenario B2: killed in the middle of a file copy. The resumed run must leave no temporary
+    /// file of its own anywhere in or next to the target, and keep the user's own `.part` file.
+    #[test]
+    fn f2_a_crash_mid_copy_leaves_no_part_file_behind() {
+        let (d, r, app, before) = crash_setup();
+        let j = job(&r);
+        let said = crash_at(&d.path().join("sb"), &app, f64::MAX, f64::MAX, true);
+        assert!(!parts_under(j.dst.parent().unwrap()).is_empty(), "the crash left a temporary file: {said}");
+        // a `.part` file of the user's own lands in the target before the retry
+        let theirs = j.dst.join("manifests").join("theirs.part");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, USERS).unwrap();
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(parts_under(j.dst.parent().unwrap()), [theirs.clone()], "only the user's own .part is left");
+        assert_eq!(fs::read(&theirs).unwrap(), USERS);
+        let copied: BTreeMap<String, String> = tree_hashes(&j.dst).into_iter().filter(|(k, _)| !k.ends_with(".part")).collect();
+        assert_eq!(copied, before);
+    }
+
+    /// Scenarios D and E: killed after the junction was made (backup still on disk, or already in
+    /// the Recycle Bin). The retry must put things right and finish with something to undo.
+    #[test]
+    fn f3_a_crash_after_the_junction_is_put_right_and_can_be_undone() {
+        for (name, from, to) in [("junction made", 98.0, 98.5), ("backup in the bin", 98.5, 99.99)] {
+            let (d, r, app, before) = crash_setup();
+            let j = job(&r);
+            crash_at(&d.path().join("sb"), &app, from, to, false);
+            assert!(is_reparse(&j.src), "{name}: the crash landed after the junction");
+            let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let backup = fin.recycled_backup.expect(name);
+            assert_eq!(tree_hashes(&j.src), before, "{name}");
+            undo(&j.src, &backup, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!is_reparse(&j.src) && tree_hashes(&j.src) == before, "{name}: original back in place");
+        }
+    }
+
     #[test]
     fn pauses_while_the_app_runs_and_refuses_unsafe_jobs() {
         let (_d, r, app) = setup();
