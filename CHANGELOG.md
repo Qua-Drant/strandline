@@ -5,6 +5,11 @@
 ### Fixed
 - Recycle Bin limit: the space already used in the Recycle Bin is now checked on the volume of each recycled path, not on the drive passed in by the caller. Resumed migrations no longer fail for no reason, or overfill the target drive's Recycle Bin (#4).
 - Migration journal: keys in `.strandline-migrate.json` are validated before use, so a malformed or tampered journal can no longer point recycling outside the target folder; the journal is written to a temporary file and atomically replaced (#5).
+- Migration killed during the switch (Task Manager, power cut): the original folder no longer stays renamed to `<name>.strandline-old` with nothing at its path. The switch is recorded in the journal before the rename, and the original is put back at start-up and before any retry, also when the junction had already been made or the backup was already in the Recycle Bin. Empty folders an app recreated at the old path give way; a file there stops it with a message naming both places.
+- Migration resume: a source that holds far fewer of the files the journal recorded (e.g. a folder an app recreated after such a crash) is no longer resumed, so the verified copies are never sent to the Recycle Bin as "no longer in the source".
+- Migration temporary files: copies are written in the migration's own folder next to the target (`.<name>.strandline-parts`); what a hard kill leaves there is cleared by the next run, and no `.part` file ends up inside the target or shows through the junction. A user's own `.part` files are still never touched.
+- Migration undo after a crash: a migration killed after the junction was made can be undone. A switch cut short is rolled back; one that had finished but whose record was not saved gets its 搬回 entry at the next start-up.
+- Settings file (`strandline.json`): written to a temporary file, flushed to the disk and then put in place in one step, so a power cut leaves the old or the new file whole. A damaged file is no longer silently replaced by defaults: it is kept as `strandline.json.damaged-<time>` and reported in the activity log; a file that cannot be read is never written over.
 
 ### Security
 - Tauri upgraded to 2.13.0, which moves the Linux GTK stack to `glib` 0.22 and updates `cookie` to 0.18.3, closing the `glib` and `cookie` security alerts (#6).

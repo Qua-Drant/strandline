@@ -4,12 +4,12 @@
 use crate::catalog::How;
 use crate::commands::{blocking, current, lock, target, CmdResult};
 use crate::finder;
-use crate::migrate::{self, Control, Event, Job, Probes};
+use crate::migrate::{self, Control, Event, Job, Probes, Recovery};
 use crate::model::*;
 use crate::recycle;
 use crate::rules;
 use crate::sandbox::Roots;
-use crate::store::{now_ms, UndoRecord};
+use crate::store::{note, now_ms, PendingMigration, Store, UndoRecord};
 use crate::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -324,6 +324,58 @@ fn apps_for(move_id: &str) -> (Vec<String>, String) {
     (names.iter().map(|s| s.to_string()).collect(), label.to_string())
 }
 
+/// Record a finished migration: the activity entry and the undo record that puts the original back
+/// (from `backup`, in the Recycle Bin when `in_bin`). Returns the note shown with it.
+#[allow(clippy::too_many_arguments)]
+fn record_migration(st: &mut Store, move_id: &str, src: &Path, dst: &Path, backup: &Path, in_bin: bool, bytes: u64, linked: bool, extra: Option<&str>) -> String {
+    let rec = UndoRecord { migration: Some((src.to_string_lossy().to_string(), backup.to_string_lossy().to_string(), in_bin)), ..Default::default() };
+    let g = gb(bytes);
+    let rc = Receipt { items: vec![ReceiptItem { id: move_id.to_string(), name: src.display().to_string(), act: "keep".into(), level: "L4".into(), gb: g, undoable: true }], ..Default::default() };
+    let mut note = if linked { "原处留了目录联接，原路径照常可用" } else { "原路径没有保留联接" }.to_string();
+    if let Some(x) = extra { note = format!("{x}；{note}"); }
+    let id = st.next_id("r");
+    st.log(ActivityEvent { id: String::new(), day: String::new(), time: String::new(), kind: "move".into(),
+        title: format!("迁移 {} → {}", src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), dst.display()),
+        detail: note.clone(), amount: format!("{g:.1} GB"), undo: format!("搬回 {}:", src.to_string_lossy().chars().next().unwrap_or('C')),
+        items: vec![], undone: false, at: 0, receipt: Some(id.clone()) });
+    st.data.undo.insert(id, UndoRecord { receipt: rc, at: now_ms(), ..rec });
+    note
+}
+
+/// Tell the user what `migrate::recover` did for a migration a hard kill or power cut stopped:
+/// a switch cut short got its original back; a finished migration missing its record gets one, so
+/// it can be undone; one that could not be put right says where the original is.
+fn note_recovery(st: &mut Store, p: &PendingMigration, res: Result<Recovery, String>) {
+    let (src, dst) = (Path::new(&p.src), Path::new(&p.dst));
+    let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.src.clone());
+    match res {
+        Ok(Recovery::Nothing) => {}
+        Ok(Recovery::PutBack(b)) => {
+            let mut e = note(format!("迁移被打断：{name} 已放回原处"),
+                format!("上次迁移在切换时被打断（强退或断电），原文件夹已从 {} 改回 {}。新位置 {} 的副本保留，重试会接着迁移", b.display(), src.display(), dst.display()));
+            e.kind = "move".into();
+            st.log(e);
+        }
+        Ok(Recovery::Finished(b)) => {
+            record_migration(st, &p.move_id, src, dst, &b, true, recycle::size_on_disk(dst), true, Some("上次迁移在收尾时被打断，已补上记录"));
+        }
+        Err(e) => { st.log(note(format!("迁移被打断：{name} 没能自动恢复"), e)); }
+    }
+}
+
+/// At start-up, before anything else: put right the migrations that were under way when the app
+/// last stopped (recorded in `migrating` before they started; a clean end removes them).
+pub fn recover_migrations(st: &mut Store) {
+    let pending = std::mem::take(&mut st.data.migrating);
+    if pending.is_empty() { return; }
+    for p in &pending {
+        let res = migrate::recover(Path::new(&p.src), Path::new(&p.dst));
+        if let Err(e) = &res { log::error!("could not recover the migration of {}: {e}", p.src); }
+        note_recovery(st, p, res);
+    }
+    st.save();
+}
+
 #[tauri::command]
 pub fn start_migration(app: AppHandle, state: State<AppState>, move_id: String, to: String, opts: MigrateOptions) -> CmdResult<()> {
     writable(&state)?;
@@ -341,8 +393,23 @@ pub fn start_migration(app: AppHandle, state: State<AppState>, move_id: String, 
     let (apps, label) = apps_for(&move_id);
     let job = Job { src: src.clone(), dst: dst.clone(), link: opts.link, verify: opts.verify, apps, app_label: label };
     let app_dir = app_data(&state);
+    let pending = PendingMigration { move_id: move_id.clone(), src: src.to_string_lossy().to_string(), dst: dst.to_string_lossy().to_string() };
+    // an earlier run of this job cut short during the switch: put the original back first (a
+    // finished one is left alone: preflight says it is a link already)
+    if let r @ Recovery::PutBack(_) = migrate::recover(&src, &dst)? {
+        let mut st = lock(&state.store);
+        note_recovery(&mut st, &pending, Ok(r));
+        st.save();
+    }
     // refuse obviously bad jobs right away, before showing progress
     let total_bytes = migrate::preflight(&job, &roots, &app_dir, &Probes { free_bytes: &migrate::free_bytes, running: &|_| false })?;
+    // on record before anything is written, so the next start-up can put right a hard kill
+    {
+        let mut st = lock(&state.store);
+        st.data.migrating.retain(|p| *p != pending);
+        st.data.migrating.push(pending.clone());
+        st.save();
+    }
     let total_gb = gb(total_bytes);
     let ctl = Arc::new(Control::default());
     let init_prog = MigrationProgress { move_id: move_id.clone(), pct: 0.0, state: "running", drive: dst_drive.clone(), gb: total_gb, freed: Some(false), message: None };
@@ -366,23 +433,21 @@ pub fn start_migration(app: AppHandle, state: State<AppState>, move_id: String, 
         });
         let cancelled = ctl.cancel.load(Ordering::Relaxed);
         *lock(&state.migration) = None;
+        if res.is_ok() { forget_in_scan(&state, std::slice::from_ref(&job.src)); }
+        // the record of the finished migration and the end of the pending one go in the same save
+        let recorded = {
+            let mut st = lock(&state.store);
+            st.data.migrating.retain(|p| *p != pending);
+            let note = res.as_ref().ok().map(|fin| {
+                let backup = fin.recycled_backup.clone().or(fin.kept_backup.clone()).unwrap_or_default();
+                record_migration(&mut st, &move_id, &job.src, &job.dst, &backup, fin.recycled_backup.is_some(), fin.bytes, fin.linked, None)
+            });
+            st.save();
+            note
+        };
         match res {
             Ok(fin) => {
-                forget_in_scan(&state, std::slice::from_ref(&job.src));
-                let backup = fin.recycled_backup.clone().or(fin.kept_backup.clone()).unwrap_or_default();
-                let rec = UndoRecord { migration: Some((job.src.to_string_lossy().to_string(), backup.to_string_lossy().to_string(), fin.recycled_backup.is_some())), ..Default::default() };
-                let g = gb(fin.bytes);
-                let rc = Receipt { items: vec![ReceiptItem { id: move_id.clone(), name: job.src.display().to_string(), act: "keep".into(), level: "L4".into(), gb: g, undoable: true }], ..Default::default() };
-                let note = if fin.linked { "原处留了目录联接，原路径照常可用" } else { "原路径没有保留联接" }.to_string();
-                let mut st = lock(&state.store);
-                let id = st.next_id("r");
-                st.log(ActivityEvent { id: String::new(), day: String::new(), time: String::new(), kind: "move".into(),
-                    title: format!("迁移 {} → {}", job.src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), job.dst.display()),
-                    detail: note.clone(), amount: format!("{g:.1} GB"), undo: format!("搬回 {}:", job.src.to_string_lossy().chars().next().unwrap_or('C')),
-                    items: vec![], undone: false, at: 0, receipt: Some(id.clone()) });
-                st.data.undo.insert(id, UndoRecord { receipt: rc, at: now_ms(), ..rec });
-                st.save();
-                drop(st);
+                let (g, note) = (gb(fin.bytes), recorded.unwrap_or_default());
                 let _ = app.emit("migration-progress", MigrationProgress { move_id: move_id.clone(), pct: 100.0, state: "done", drive: dst_drive.clone(), gb: g, freed: Some(false), message: Some(note) });
             }
             Err(e) if cancelled || e.starts_with("已停止") => {

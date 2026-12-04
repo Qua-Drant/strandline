@@ -9,7 +9,7 @@ import { useData } from '../services/useData';
 type Kind = EventKind;
 type Ev = ActivityEvent;
 
-const KIND: Record<Kind, [string, string, string]> = { clean: ['清理', 'var(--l1)', 'none'], move: ['迁移', 'var(--l4)', 'inset 0 0 0 1px var(--line-2)'], rule: ['整理', 'var(--l2)', 'none'], scan: ['扫描', 'var(--line-2)', 'none'] };
+const KIND: Record<Kind, [string, string, string]> = { clean: ['清理', 'var(--l1)', 'none'], move: ['迁移', 'var(--l4)', 'inset 0 0 0 1px var(--line-2)'], rule: ['整理', 'var(--l2)', 'none'], scan: ['扫描', 'var(--line-2)', 'none'], note: ['提醒', 'var(--l3)', 'none'] };
 const FILTERS: [Kind | 'all', string][] = [['all', '全部'], ['clean', '清理'], ['move', '迁移'], ['rule', '整理'], ['scan', '扫描']];
 
 export function Activity() {
@@ -53,7 +53,7 @@ export function Activity() {
                   <div className="ev-r">
                     <span className="mono ev-amt">{e.amount}</span>
                     {!!e.undo && !un && <button type="button" className="link-btn small" onClick={async () => { await diskService.undoActivity(e.id); await reload(); pushToast({ kind: 'ok', title: '已' + e.undo.replace(/^撤销.*/, '撤销'), sub: e.title }, 5000); }}>{e.undo}</button>}
-                    {(un || (!e.undo && e.kind !== 'scan')) && <span className="muted small">{un ? '已撤销' : '不可撤销'}</span>}
+                    {(un || (!e.undo && e.kind !== 'scan' && e.kind !== 'note')) && <span className="muted small">{un ? '已撤销' : '不可撤销'}</span>}
                   </div>
                   {isOpen && e.items.length > 0 && (
                     <ul className="ev-items">{e.items.map(([lv, name, amt]) => <li key={name}><span className={'sw10 sw-' + lv} /><span className="ellipsis">{name}</span><span className="mono ev-amt">{amt}</span></li>)}</ul>
