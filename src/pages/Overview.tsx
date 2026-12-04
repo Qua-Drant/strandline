@@ -12,7 +12,7 @@ import { PATHS } from '../routes';
 import { PageHeader, Scroll } from '../shell/parts';
 import { useShell } from '../shell/context';
 
-const KIND_UI: Record<EventKind, [string, string]> = { scan: ['扫描', 'var(--line-2)'], rule: ['整理', 'var(--l2)'], clean: ['清理', 'var(--l1)'], move: ['迁移', 'var(--l4)'] };
+const KIND_UI: Record<EventKind, [string, string]> = { scan: ['扫描', 'var(--line-2)'], rule: ['整理', 'var(--l2)'], clean: ['清理', 'var(--l1)'], move: ['迁移', 'var(--l4)'], note: ['提醒', 'var(--l3)'] };
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 const greeting = () => { const h = new Date().getHours(); return h < 5 ? '夜深了' : h < 11 ? '早上好' : h < 13 ? '中午好' : h < 18 ? '下午好' : '晚上好'; };
 

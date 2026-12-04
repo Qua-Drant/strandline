@@ -1,10 +1,13 @@
 //! Local persistence in the app data folder (%APPDATA%\Strandline): settings, rules, the 90-day
-//! activity log, daily free-space samples and undo receipts. Plain JSON files, written atomically.
+//! activity log, daily free-space samples and undo receipts. Plain JSON files, written atomically
+//! and durably (flushed to the disk before they replace the old file). A file that cannot be read
+//! or parsed is never silently replaced by defaults: it is kept and the problem is reported.
 
 use crate::model::{ActivityEvent, Receipt, Rule, RuleTemplate, Settings};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const DAY_MS: i64 = 86_400_000;
@@ -31,6 +34,15 @@ pub struct UndoRecord {
     pub at: i64,
 }
 
+/// A migration under way: recorded before it starts and dropped when it ends, so that after a hard
+/// kill or power cut the next start-up knows what to put right (`actions::recover_migrations`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PendingMigration {
+    pub move_id: String,
+    pub src: String,
+    pub dst: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Data {
     #[serde(default)]
@@ -49,32 +61,153 @@ pub struct Data {
     pub sizes: BTreeMap<String, BTreeMap<i64, BTreeMap<String, f64>>>,
     #[serde(default)]
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrating: Vec<PendingMigration>,
 }
 
 pub struct Store {
     dir: PathBuf,
     pub data: Data,
+    /// Why the saved data could not be used, if so (also in the activity log).
+    pub problem: Option<String>,
+    /// The file could not be read or set aside: never write over it.
+    keep_file: bool,
 }
 
-fn read_json<T: DeserializeOwned + Default>(p: &Path) -> T {
-    fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// How reading a JSON file went.
+enum Read<T> {
+    Missing,
+    Ok(T),
+    /// read, but not valid (cut short, empty, not JSON, wrong shape)
+    Damaged(String),
+    /// there, but could not be read (locked, no permission)
+    Unreadable(String),
 }
 
+fn read_json<T: DeserializeOwned>(p: &Path) -> Read<T> {
+    let mut tries = 0;
+    loop {
+        match fs::read(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+            // antivirus or a backup tool may hold it for a moment
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Read::Unreadable(e.to_string()),
+            Ok(b) => return serde_json::from_slice(&b).map_or_else(|e| Read::Damaged(e.to_string()), Read::Ok),
+        }
+    }
+}
+
+/// Points where a test can make `write_json` fail.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FailAt {
+    BeforeReplace,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AT: std::cell::Cell<Option<FailAt>> = const { std::cell::Cell::new(None) };
+}
+
+fn fail_point(at: FailAt) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get()) == Some(at) {
+        return Err(std::io::Error::other(format!("injected failure: {at:?}")));
+    }
+    let _ = at;
+    Ok(())
+}
+
+/// Write `v` to `p` atomically and durably: to a temporary file, flushed to the disk (`sync_all`),
+/// then put in place of the old file in one step. A failure or a power cut at any point leaves
+/// either the old file or the new one, whole.
 fn write_json<T: Serialize>(p: &Path, v: &T) -> std::io::Result<()> {
     let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
-    fs::rename(&tmp, p)
+    let bytes = serde_json::to_vec_pretty(v)?;
+    let written = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fail_point(FailAt::BeforeReplace)?;
+        replace(&tmp, p)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Put `from` in place of `to` in one step, and wait until the change is on the disk.
+#[cfg(windows)]
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (f, t) = (wide(from), wide(to));
+    let mut wait = 50;
+    loop {
+        if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // antivirus or the indexer may hold the old file for a moment
+        if wait > 1600 || !(e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) {
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        wait *= 2;
+    }
+}
+
+#[cfg(not(windows))]
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)?;
+    if let Some(dir) = to.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl Store {
-    /// Open the store in `dir` (created if needed). Missing or unreadable files start empty.
+    /// Open the store in `dir` (created if needed). A missing file starts empty. A file that is
+    /// damaged is set aside (renamed, kept as it is) and the app starts with defaults; one that
+    /// cannot be read, or set aside, is left where it is and never written over. Either way the
+    /// problem is reported (`problem`, the activity log), never silently reset.
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        let mut data: Data = read_json(&dir.join("strandline.json"));
+        let file = dir.join("strandline.json");
+        let (mut data, mut problem, mut keep_file) = (Data::default(), None, false);
+        match read_json::<Data>(&file) {
+            Read::Missing => {}
+            Read::Ok(d) => data = d,
+            Read::Damaged(e) => {
+                let aside = dir.join(format!("strandline.json.damaged-{}", now_ms()));
+                match fs::rename(&file, &aside) {
+                    Ok(()) => problem = Some(format!("设置文件 strandline.json 已损坏（{e}），可能是写入时断电或被强退。原文件已原样保留为 {}，这次先用默认设置、规则和记录", aside.display())),
+                    Err(e2) => {
+                        keep_file = true;
+                        problem = Some(format!("设置文件 {} 已损坏（{e}），也没能把它另存（{e2}）。为免覆盖它，这次运行不会保存任何改动", file.display()));
+                    }
+                }
+            }
+            Read::Unreadable(e) => {
+                keep_file = true;
+                problem = Some(format!("读不了设置文件 {}（{e}），没有当成损坏处理。为免覆盖它，这次运行不会保存任何改动，请关掉占用它的程序后重开 Strandline", file.display()));
+            }
+        }
         if data.rules.is_empty() {
             data.rules = default_rules();
         }
-        Store { dir, data }
+        let mut store = Store { dir, data, problem: problem.clone(), keep_file };
+        if let Some(p) = problem {
+            log::error!("{p}");
+            store.log(note("设置文件没能读出".into(), p));
+            store.save();
+        }
+        store
     }
 
     /// %APPDATA%\Strandline, or `STRANDLINE_DATA_DIR` (used for development and end-to-end tests).
@@ -91,6 +224,10 @@ impl Store {
     }
 
     pub fn save(&self) {
+        if self.keep_file {
+            log::warn!("not saving: strandline.json could not be read and is kept as it is");
+            return;
+        }
         if let Err(e) = write_json(&self.dir.join("strandline.json"), &self.data) {
             log::warn!("could not save settings: {e}");
         }
@@ -140,6 +277,12 @@ impl Store {
         self.data.undo.retain(|_, u| u.at >= cutoff);
         id
     }
+}
+
+/// An activity entry that only tells the user something (nothing to undo).
+pub fn note(title: String, detail: String) -> ActivityEvent {
+    ActivityEvent { id: String::new(), day: String::new(), time: String::new(), kind: "note".into(), title, detail,
+        amount: String::new(), undo: String::new(), items: vec![], undone: false, at: 0, receipt: None }
 }
 
 fn when(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -213,6 +356,47 @@ mod tests {
             assert_eq!(kept.len(), 1, "{name}: the damaged file's bytes are kept (as {kept:?})");
             assert!(problem.contains(&kept[0]), "{name}: the report names where they are: {problem}");
         }
+    }
+
+    /// A save that fails after the new content was written and flushed, before it replaced the
+    /// file, leaves the old file byte for byte and no temporary file.
+    #[test]
+    fn a_failed_save_keeps_the_old_file_whole() {
+        let dir = crate::testutil::tmp();
+        let mut s = Store::open(dir.path().to_path_buf());
+        s.data.settings.scan_root = "X:\\old".into();
+        s.save();
+        let file = dir.path().join("strandline.json");
+        let old = fs::read(&file).unwrap();
+        s.data.settings.scan_root = "X:\\new".into();
+        FAIL_AT.with(|f| f.set(Some(FailAt::BeforeReplace)));
+        let res = write_json(&file, &s.data);
+        FAIL_AT.with(|f| f.set(None));
+        assert!(res.is_err_and(|e| e.to_string().contains("injected")));
+        assert_eq!(fs::read(&file).unwrap(), old);
+        assert_eq!(crate::testutil::names(dir.path()), ["strandline.json"]);
+        assert_eq!(Store::open(dir.path().to_path_buf()).data.settings.scan_root, "X:\\old");
+    }
+
+    /// A settings file that is there but cannot be read (another program holds it) is not taken for
+    /// damaged and never written over; the problem is reported.
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_settings_file_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::testutil::tmp();
+        let mut s = Store::open(dir.path().to_path_buf());
+        s.data.settings.scan_root = "X:\\mine".into();
+        s.save();
+        let file = dir.path().join("strandline.json");
+        let old = fs::read(&file).unwrap();
+        let s = {
+            let _holder = fs::File::options().read(true).share_mode(0).open(&file).unwrap();
+            Store::open(dir.path().to_path_buf())
+        };
+        assert!(s.problem.as_deref().is_some_and(|p| p.contains("读不了")), "{:?}", s.problem);
+        s.save();
+        assert_eq!(fs::read(&file).unwrap(), old, "not written over");
     }
 
     /// The settings file is replaced atomically and durably: written to a temporary file, flushed

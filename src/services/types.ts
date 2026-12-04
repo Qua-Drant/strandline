@@ -133,7 +133,8 @@ export interface RuleTemplate { name: string; when: [string, string][]; do: stri
 export interface RuleRun { n: number; gb: number; files: [string, number][] }
 
 // ---- Activity page
-export type EventKind = 'clean' | 'move' | 'rule' | 'scan';
+/** `note`: something the app tells the user (e.g. a migration it put right after a crash); nothing to undo */
+export type EventKind = 'clean' | 'move' | 'rule' | 'scan' | 'note';
 export interface ActivityEvent {
   id: string; day: string; time: string; kind: EventKind; title: string; detail: string; amount: string;
   /** label of the undo action ("撤销" / "搬回 C:"), "" when not undoable */

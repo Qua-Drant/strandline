@@ -49,7 +49,12 @@ pub fn run() {
             actions::start_scheduler(app.handle().clone());
             Ok(())
         })
-        .manage(AppState::new(Store::open(Store::default_dir())))
+        .manage(AppState::new({
+            let mut store = Store::open(Store::default_dir());
+            // migrations a hard kill or power cut stopped: put them right before anything else runs
+            actions::recover_migrations(&mut store);
+            store
+        }))
         .invoke_handler(tauri::generate_handler![
             commands::list_drives, commands::get_map_model, commands::scan_drive, commands::cancel_scan,
             commands::get_suggestions, actions::clean_items, actions::undo_item, actions::undo_receipt,

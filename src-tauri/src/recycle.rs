@@ -234,6 +234,16 @@ pub fn in_bin(original: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("回收站里找不到 {}", original.display()))
 }
 
+/// The original path of the item most recently recycled from the folder `dir` whose name passes `keep`.
+pub fn newest_recycled_from(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Option<PathBuf>, String> {
+    let want = dir.to_string_lossy().to_lowercase();
+    Ok(trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?
+        .into_iter()
+        .filter(|it| it.original_parent.to_string_lossy().to_lowercase() == want && keep(&it.name.to_string_lossy()))
+        .max_by_key(|it| it.time_deleted)
+        .map(|it| it.original_path()))
+}
+
 /// Put recycled items back where they were. Returns paths that could not be restored.
 pub fn restore(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let items = trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?;
