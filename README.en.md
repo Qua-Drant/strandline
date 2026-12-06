@@ -107,6 +107,18 @@ npm run desktop    # needs Rust (stable-msvc) + VS C++ build tools
 
 Then set *Settings › 扫描 › 扫描范围* to the full path of `sandbox\demo` and turn read-only mode off. Scans, cleaning, undo and migration then only happen inside that folder.
 
+### Try it and tell us
+
+The current version is a pre-release and we are looking for people to try it on real machines. Feedback we want most:
+
+- **Migrating a real, large folder** — WeChat files, Ollama models, WSL, a Docker disk or a big folder of your own; afterwards open the program that uses it and check the data is all there and new files land on the new drive;
+- **Undo** — undo a clean-up, and move a migrated folder back: do the files return where they were?
+- **SmartScreen / antivirus** — the installer is not signed; note any prompt you get when downloading, installing, running or migrating, and which antivirus you use;
+- **Windows 10** — does installing, scanning and migrating work?
+- **High-DPI scaling** — at 125% / 150% / 200%, on 4K, across monitors with different scaling: is text sharp, is anything cut off?
+
+Try migration on a folder that is not precious first, and note its file count and size beforehand. Then open an issue with the [trial feedback](https://github.com/Qua-Drant/strandline/issues/new?template=trial_feedback.yml) template (the form is in Chinese; answers in English are welcome). If files go missing, get damaged or moved unexpectedly, report it privately as described in [SECURITY.md](SECURITY.md). Installing, upgrading, uninstalling and recovering from a hard kill mid-migration are also tested in the cloud with the released installers by a separate workflow ([Real-installer checks](https://github.com/Qua-Drant/strandline/actions/workflows/realdevice.yml)); trying it on real machines covers what the cloud cannot.
+
 ## Stack and numbers
 
 | | |

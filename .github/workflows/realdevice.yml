@@ -1,0 +1,93 @@
+name: Real-installer checks
+
+# 用发布页上正式发布的安装包，在 GitHub 托管的 Windows 上实测：静默安装旧版 → 覆盖升级 → 卸载、
+# 迁移真软件（Ollama）的数据目录、迁移各阶段强杀后恢复、目标盘写满或中途消失（VHD）、非管理员账户。
+# 应用只有图形界面：脚本静默安装 setup.exe，再经 WebView2 调试协议调用已安装应用自己的后端命令
+# （与界面点按钮同一路径），测的就是发布的二进制。每项结论（过／不过／无法在云端测）写进运行摘要，
+# 结果与日志作为工件 realdevice-results 上传。说明见 tools/realdevice/run.mjs。
+#
+# 手动运行：gh workflow run realdevice.yml -f old=v0.1.2 -f new=v0.1.3
+# 改动本工作流或 tools/realdevice/ 的 PR 也会自动跑一遍。
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: 先装的旧版本（发布页标签）
+        default: v0.1.2
+        required: true
+      new:
+        description: 覆盖升级到的新版本（发布页标签，须已正式发布、不是草稿）
+        default: v0.1.3
+        required: true
+      items:
+        description: 要跑的项，逗号分隔（1 安装升级卸载 · 2 Ollama · 3 强杀恢复 · 4 VHD 写满/消失 · 5 非管理员）
+        default: 1,2,3,4,5
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/realdevice.yml
+      - tools/realdevice/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: realdevice-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  realdevice:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      RD_OLD: ${{ inputs.old || 'v0.1.2' }}
+      RD_NEW: ${{ inputs.new || 'v0.1.3' }}
+      RD_ITEMS: ${{ inputs.items || '1,2,3,4,5' }}
+      RD_OUT: ${{ github.workspace }}\rd-out
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Download the released installers and check their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:RD_OUT | Out-Null
+          $info = @()
+          foreach ($v in $env:RD_OLD, $env:RD_NEW) {
+            $r = gh release view $v --json tagName,isDraft,isPrerelease,publishedAt,url | ConvertFrom-Json
+            if (-not $r -or $r.isDraft) { throw "$v 没有正式发布（不存在或还是草稿），不测" }
+            gh release download $v --pattern '*_x64-setup.exe' --pattern 'SHA256SUMS.txt' --dir "rel/$v" --clobber
+            $setup = Get-ChildItem "rel/$v/*_x64-setup.exe" | Select-Object -First 1
+            $want = (Get-Content "rel/$v/SHA256SUMS.txt" | Where-Object { $_ -match [regex]::Escape($setup.Name) }) -split '\s+' | Select-Object -First 1
+            $got = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $want) { throw "$($setup.Name) 的 SHA256 $got 与 SHA256SUMS.txt 的 $want 不一致" }
+            $info += [pscustomobject]@{ tag = $r.tagName; prerelease = $r.isPrerelease; published = $r.publishedAt; url = $r.url; setup = $setup.Name; sha256 = $got }
+          }
+          $info | ConvertTo-Json | Set-Content -Encoding utf8 "$env:RD_OUT/releases.json"
+          $info | Format-Table -AutoSize | Out-String | Write-Host
+
+      - name: Run the checks
+        shell: pwsh
+        run: |
+          $old = (Get-ChildItem "rel/$env:RD_OLD/*_x64-setup.exe").FullName
+          $new = (Get-ChildItem "rel/$env:RD_NEW/*_x64-setup.exe").FullName
+          node tools/realdevice/run.mjs $old $new
+
+      - name: Write the summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:RD_OUT/summary.md") { Get-Content "$env:RD_OUT/summary.md" -Raw -Encoding utf8 | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+          else { '没有生成 summary.md，见工件里的 run.log' | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: realdevice-results
+          path: rd-out
+          if-no-files-found: warn

@@ -107,6 +107,18 @@ npm run desktop    # 需要 Rust（stable-msvc）+ VS C++ 生成工具
 
 然后在「设置 › 扫描 › 扫描范围」填 `sandbox\demo` 的完整路径并关闭只读模式，之后所有扫描、清理、撤销、迁移都只发生在这个文件夹里。
 
+### 参与试用
+
+现在的版本是预发布版，正在找人在真机上试用。最想要反馈的是这几项：
+
+- **真实大目录迁移**：微信文件、Ollama 模型、WSL、Docker 磁盘或自己的大文件夹，迁移后打开原来的程序用一用，看数据都在、新文件写到新盘；
+- **撤销**：清理后撤销、迁移后「搬回」，文件是否回到原处；
+- **SmartScreen / 杀毒软件拦截**：安装包未签名，记下下载、安装、运行、迁移时出现的提示和用的杀软；
+- **Windows 10**：安装、扫描、迁移是否正常；
+- **高分屏缩放**：125% / 150% / 200%、4K、多屏不同缩放下文字是否清晰、界面有没有被裁切。
+
+建议先在不重要的文件夹上试迁移，迁移前记下文件数和大小。试完请用 [试用反馈](https://github.com/Qua-Drant/strandline/issues/new?template=trial_feedback.yml) 模板提 issue；如果遇到文件丢失、损坏或被意外移动，请按 [SECURITY.md](SECURITY.md) 私密报告。安装、升级、卸载、迁移中强杀恢复等场景另有云端工作流用发布页的正式安装包实测（[Real-installer checks](https://github.com/Qua-Drant/strandline/actions/workflows/realdevice.yml)），真机试用补的是云端测不到的部分。
+
 ## 技术栈与指标
 
 | | |
