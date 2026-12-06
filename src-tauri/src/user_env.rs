@@ -319,9 +319,15 @@ fn owner(cur: Option<&EnvVal>, eb: &EnvBackup) -> Owner {
 /// Set `OLLAMA_MODELS = dst` (`REG_SZ` for the concrete target path) unless the current value is
 /// neither the snapshot taken before the migration nor already `dst`: a path the user chose while
 /// the copy ran (or before a restart finished the migration) is never overwritten.
+///
+/// A value that already points at `dst` is left exactly as it is (its bytes and its `REG_SZ` /
+/// `REG_EXPAND_SZ` type), so a rollback, which then has nothing to take back, leaves the user's
+/// original value whole.
 pub fn apply_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvApply, String> {
-    if let Owner::Other(v) = owner(env.get_user(&eb.name)?.as_ref(), eb) {
-        return Ok(EnvApply::KeptThirdParty(v));
+    match owner(env.get_user(&eb.name)?.as_ref(), eb) {
+        Owner::Other(v) => return Ok(EnvApply::KeptThirdParty(v)),
+        Owner::Ours => return Ok(EnvApply::Written(env.get_system(&eb.name))),
+        Owner::Unset | Owner::Prior => {}
     }
     let expand_sz = eb.set_to.contains('%');
     env.set_user(&eb.name, &EnvVal { value: eb.set_to.clone(), expand_sz })?;
@@ -393,6 +399,22 @@ mod tests {
         assert_eq!(old.target, EnvTarget::Sandbox);
         let reg: EnvBackup = serde_json::from_str(r#"{"name":"OLLAMA_MODELS","target":"registry"}"#).unwrap();
         assert_eq!(reg.target, EnvTarget::Registry);
+    }
+
+    /// r3 item 4: a value that already pointed at the target before the migration (here a
+    /// `REG_EXPAND_SZ` spelling of it) is left byte for byte and type for type by the commit, and the
+    /// rollback leaves it so too.
+    #[test]
+    fn a_value_already_pointing_at_the_target_keeps_its_bytes_and_type() {
+        let d = crate::testutil::tmp();
+        let env = FileEnvStore::new(d.path().to_path_buf());
+        let orig = EnvVal { value: r"D:\Ollama\models\".into(), expand_sz: true };
+        env.set_user(OLLAMA_MODELS_VAR, &orig).unwrap();
+        let b = EnvBackup { name: OLLAMA_MODELS_VAR.into(), prev: Some(orig.value.clone()), expand_sz: true, set_to: r"D:\Ollama\models".into(), ..Default::default() };
+        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::Written(None));
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(orig.clone()), "not rewritten");
+        assert_eq!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::Unchanged);
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(orig));
     }
 
     /// Committing and rolling back only touch a value this migration owns: a third path set after

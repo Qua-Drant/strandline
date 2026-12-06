@@ -176,6 +176,11 @@ struct Journal {
     /// `parts_dir`. Whatever a hard kill leaves in it is cleared by the next run. A number, never a path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parts: Option<u32>,
+    /// The folder beside the target where `.part` files of a `0.1.2` run were set aside: the number
+    /// for `legacy_parts_dir`. Saved before the first file moves, so every later run (after a
+    /// pause, a cancel, a hard kill) reports the same folder. A number, never a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy: Option<u32>,
 }
 
 pub fn journal_path(dst: &Path) -> PathBuf {
@@ -320,28 +325,90 @@ fn legacy_parts_dir(dst: &Path, n: u32) -> PathBuf {
     dst.with_file_name(if n <= 1 { format!(".{name}.strandline-legacy-parts") } else { format!(".{name}.strandline-legacy-parts{n}") })
 }
 
-/// Move `files` (under `dst`) into a new folder of this run's own beside the target, keeping their
-/// paths relative to `dst`. A `0.1.2` journal never recorded which `.part` name its run actually
-/// created (it skipped a name already taken), so a file matching one may be the user's: it is kept
-/// whole on the same volume for the user to check, not recycled. Returns the folder.
-fn set_aside_legacy_parts(dst: &Path, files: &[PathBuf]) -> Result<PathBuf, String> {
-    let mut dir = None;
-    for n in 1..=1000 {
-        let d = legacy_parts_dir(dst, n);
-        match fs::create_dir(&d) {
-            Ok(()) => { dir = Some(d); break; }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("建不了存放旧版临时文件的文件夹 {}：{e}", d.display())),
+/// The list inside a set-aside folder: the target's path on the first line, then each file's path
+/// relative to the target. Written before the files move, so the folder can be found again (also
+/// after the journal is gone, `set_aside_for`) and says what it holds.
+const ASIDE_LIST: &str = ".strandline-set-aside.txt";
+
+fn write_aside_list(dir: &Path, dst: &Path, rels: &[String]) -> Result<(), String> {
+    let mut part = OwnTemp::create_in(dir)?;
+    let text = std::iter::once(dst.to_string_lossy().to_string()).chain(rels.iter().cloned()).collect::<Vec<_>>().join("\n") + "\n";
+    part.file().write_all(text.as_bytes())
+        .and_then(|_| part.file().sync_all())
+        .and_then(|_| part.place(&dir.join(ASIDE_LIST)))
+        .map_err(|e| format!("写不了 {} 里的清单：{e}", dir.display()))
+}
+
+/// The files the list in `dir` names, if it is a set-aside folder of `dst`.
+fn read_aside_list(dir: &Path, dst: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(dir.join(ASIDE_LIST)).ok()?;
+    let mut lines = text.lines();
+    let same = |a: &str, b: &Path| a.trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'));
+    if !same(lines.next()?, dst) { return None; }
+    Some(lines.filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+/// Move `files` (under `dst`) into the folder of this migration's own beside the target, keeping
+/// their paths relative to `dst`. A `0.1.2` journal never recorded which `.part` name its run
+/// actually created (it skipped a name already taken), so a file matching one may be the user's: it
+/// is kept whole on the same volume for the user to check, not recycled. The folder is made (and its
+/// number saved in the journal) and the list written before anything moves; a later run reuses it.
+fn set_aside_legacy_parts(dst: &Path, files: &[PathBuf], journal: &mut Journal, jpath: &Path) -> Result<PathBuf, String> {
+    let reuse = journal.legacy.map(|n| legacy_parts_dir(dst, n)).filter(|d| !is_reparse(d) && read_aside_list(d, dst).is_some());
+    let dir = match reuse {
+        Some(d) => d,
+        None => {
+            let mut made = None;
+            for n in 1..=1000 {
+                let d = legacy_parts_dir(dst, n);
+                match fs::create_dir(&d) {
+                    Ok(()) => { made = Some((n, d)); break; }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("建不了存放旧版临时文件的文件夹 {}：{e}", d.display())),
+                }
+            }
+            let (n, d) = made.ok_or_else(|| format!("{} 旁边存放旧版临时文件的文件夹名都被占用了", dst.display()))?;
+            write_aside_list(&d, dst, &[])?;
+            journal.legacy = Some(n);
+            write_journal(jpath, journal)?;
+            d
         }
+    };
+    let mut rels = read_aside_list(&dir, dst).unwrap_or_default();
+    for f in files {
+        let rel = f.strip_prefix(dst).map_err(|e| format!("{}：{e}", f.display()))?.to_string_lossy().to_string();
+        if !rels.contains(&rel) { rels.push(rel); }
     }
-    let dir = dir.ok_or_else(|| format!("{} 旁边存放旧版临时文件的文件夹名都被占用了", dst.display()))?;
+    write_aside_list(&dir, dst, &rels)?;
     for f in files {
         let rel = f.strip_prefix(dst).map_err(|e| format!("{}：{e}", f.display()))?;
         let to = dir.join(rel);
+        if to.exists() {
+            return Err(format!("{} 里已经有 {}，没有覆盖", dir.display(), rel.display()));
+        }
         if let Some(p) = to.parent() { fs::create_dir_all(p).map_err(|e| format!("建不了 {}：{e}", p.display()))?; }
         rename_retry(f, &to).map_err(|e| format!("没能把上次旧版迁移可能留下的临时文件 {} 移到 {}（{e}）", f.display(), dir.display()))?;
     }
     Ok(dir)
+}
+
+/// A set-aside folder and how many of the files its list names it still holds.
+fn aside_report(dir: PathBuf, dst: &Path) -> Option<(PathBuf, usize)> {
+    let rels = read_aside_list(&dir, dst)?;
+    let n = rels.iter().filter(|r| dir.join(r).is_file()).count();
+    (n > 0).then_some((dir, n))
+}
+
+/// Where `.part` files of a `0.1.2` run were set aside for the migration to `dst`, found by the list
+/// inside the folder (for a migration whose journal is already gone, scenario F).
+pub fn set_aside_for(dst: &Path) -> Option<(PathBuf, usize)> {
+    let name = dst.file_name()?.to_string_lossy().to_lowercase();
+    let prefix = format!(".{name}.strandline-legacy-parts");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dst.parent()?).ok()?.flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
+        .map(|e| e.path()).filter(|p| p.is_dir() && !is_reparse(p)).collect();
+    dirs.sort();
+    dirs.into_iter().find_map(|d| aside_report(d, dst))
 }
 
 /// Remove what an interrupted run left in its own folder for temporary files: files named
@@ -378,6 +445,12 @@ enum FailAt {
 #[cfg(test)]
 thread_local! {
     static FAIL_AT: std::cell::Cell<Option<FailAt>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make removing the journal on this thread fail (`true`) or work again, for tests of callers.
+#[cfg(test)]
+pub fn fail_journal_removal(on: bool) {
+    FAIL_AT.with(|f| f.set(on.then_some(FailAt::RemoveJournal)));
 }
 
 fn fail_point(at: FailAt) -> std::io::Result<()> {
@@ -780,12 +853,10 @@ pub fn run_with_commit(
         .collect::<Result<_, _>>()?;
     let current: std::collections::BTreeSet<&RelKey> = rels.iter().collect();
 
-    let mut set_aside = None;
     if legacy_resumed {
         let stale = legacy_inline_parts(src, dst, &current, &journal);
         if !stale.is_empty() {
-            let d = set_aside_legacy_parts(dst, &stale).map_err(|e| format!("{e}。原文件夹没动"))?;
-            set_aside = Some((d, stale.len()));
+            set_aside_legacy_parts(dst, &stale, &mut journal, &jpath).map_err(|e| format!("{e}。原文件夹没动"))?;
         }
     }
 
@@ -997,6 +1068,7 @@ pub fn run_with_commit(
         return Err(roll_back_from_bin(e, &mut journal));
     }
     emit(Event::Progress(100.0));
+    let set_aside = journal.legacy.and_then(|n| aside_report(legacy_parts_dir(dst, n), dst));
     Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link, set_aside })
 }
 
@@ -1135,11 +1207,20 @@ pub fn recover_for(src: &Path, dst: &Path, expect_link: bool) -> Result<Recovery
             }
         }
     };
-    // the rename never happened, or the original was put back already: the switch is over
+    // the rename never happened, or the original was put back already: the switch is over. Unless
+    // the backup is in the Recycle Bin (scenario E) and the old path holds only folders an app
+    // recreated: then the original is in the bin and must come back
     if !linked && src.is_dir() && !backup.exists() {
-        j.switch = None;
-        let _ = write_journal(&jpath, j);
-        return Ok(Recovery::Nothing);
+        let in_bin = match recycle::in_bin(&backup) {
+            Ok(_) => true,
+            Err(e) if e.starts_with("回收站里找不到") => false,
+            Err(e) => return Err(format!("上次迁移在切换时被打断，没能确认原文件夹 {} 是否在回收站里（{e}），没有动任何文件，下次启动会再试", backup.display())),
+        };
+        if !(in_bin && has_only_empty_dirs(src)) {
+            j.switch = None;
+            let _ = write_journal(&jpath, j);
+            return Ok(Recovery::Nothing);
+        }
     }
     put_back_original(src, dst, &backup)?;
     j.switch = None;
@@ -1158,6 +1239,13 @@ fn has_only_empty_dirs(dir: &Path) -> bool {
 /// Empty directory skeletons an app auto-created at `src` give way; any real file refuses to overwrite.
 /// The copy at the new location is left in place (nothing is deleted).
 pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
+    undo_with(src, backup, from_bin, |_| Ok(()))
+}
+
+/// [`undo`], calling `before_rename` with the backup folder's identity ([`folder_id`]) once it is on
+/// disk and the old path is clear, just before it is renamed back. An error from it stops the undo
+/// there (nothing renamed).
+pub fn undo_with(src: &Path, backup: &Path, from_bin: bool, before_rename: impl FnOnce(Option<String>) -> Result<(), String>) -> Result<(), String> {
     if !is_reparse(src) && fs::symlink_metadata(src).is_ok() && !has_only_empty_dirs(src) {
         return Err(format!("{} 已经有内容，没有覆盖", src.display()));
     }
@@ -1175,15 +1263,32 @@ pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
     } else if fs::symlink_metadata(src).is_ok() && !remove_empty_tree(src) {
         return Err(format!("{} 已经有内容，没有覆盖", src.display()));
     }
+    before_rename(folder_id(backup))?;
     rename_retry(backup, src).map_err(|e| format!("没能把原文件夹放回去：{e}"))
 }
 
-/// Whether an undo of the migration of `src` (backup at `backup`) that was cut short already put the
-/// original back: `src` is a real folder with files in it, and the backup is neither on disk nor in
-/// the Recycle Bin any more.
-pub fn undo_landed(src: &Path, backup: &Path, from_bin: bool) -> bool {
-    !is_reparse(src) && src.is_dir() && !has_only_empty_dirs(src) && !backup.exists()
-        && (!from_bin || recycle::in_bin(backup).is_err_and(|e| e.starts_with("回收站里找不到")))
+/// A folder's identity on its volume (volume serial number and file index). A rename on the same
+/// volume keeps it, so the folder an undo renamed back is recognised at its new path, and an
+/// unrelated folder there is not. `None` where it cannot be read.
+#[cfg(windows)]
+pub fn folder_id(p: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let f = OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 { return None; }
+    Some(format!("{:08x}-{:08x}{:08x}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+#[cfg(not(windows))]
+pub fn folder_id(_: &Path) -> Option<String> {
+    None
+}
+
+/// Whether the journal next to `dst` still records a switch of `src` under way: the folders are not
+/// settled, so the pending record must stay for start-up recovery.
+pub fn switch_open(src: &Path, dst: &Path) -> bool {
+    load_journal(&journal_path(dst)).ok().flatten().is_some_and(|j| Path::new(&j.src) == src && j.switch.is_some())
 }
 
 /// Running process names, lower-cased.
@@ -2047,8 +2152,10 @@ mod tests {
 
             let mut st = Store::open(store_dir.clone());
             crate::actions::recover_migrations(&mut st);
-            assert!(st.data.migrating.is_empty(), "{name}: handled once");
-            assert!(Store::open(store_dir.clone()).data.migrating.is_empty(), "{name}: and saved");
+            // C2 cannot be put right without the user: its entry stays for the next try
+            let left = usize::from(name.starts_with("C2"));
+            assert_eq!(st.data.migrating.len(), left, "{name}: handled once");
+            assert_eq!(Store::open(store_dir.clone()).data.migrating.len(), left, "{name}: and saved");
             let said: Vec<String> = st.data.activity.iter().map(|e| format!("[{}] {} {}", e.kind, e.title, e.detail)).collect();
             match name {
                 n if n.starts_with("C2") => {
@@ -2305,21 +2412,81 @@ mod tests {
         assert!(!j.src.exists() && tree_hashes(&j.dst) == before && fin.recycled_backup.is_some(), "a retry finishes");
     }
 
-    /// An undo cut short after the original landed is recognised, and one cut short between the
-    /// restore from the bin and the rename picks up the backup on disk.
+    /// The folder an undo renames back keeps its identity, so a cut-short undo can tell the original
+    /// from an unrelated folder at the same path; one cut short between the restore from the bin and
+    /// the rename picks up the backup on disk.
     #[test]
-    fn an_undo_cut_short_is_recognised_or_finished() {
+    fn an_undo_cut_short_is_told_apart_from_an_unrelated_folder() {
         let (_d, r, app) = setup();
         let j = Job { link: false, ..job(&r) };
         let before = tree_hashes(&j.src);
         let backup = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap().recycled_backup.unwrap();
-        assert!(!undo_landed(&j.src, &backup, true));
         // killed right after the restore from the bin, before the rename
         assert!(recycle::restore(std::slice::from_ref(&backup)).unwrap().is_empty());
-        assert!(!undo_landed(&j.src, &backup, true));
-        undo(&j.src, &backup, true).expect("a backup already on disk is put back");
+        let mut seen = None;
+        undo_with(&j.src, &backup, true, |id| { seen = id; Ok(()) }).expect("a backup already on disk is put back");
         assert_eq!(tree_hashes(&j.src), before);
-        assert!(undo_landed(&j.src, &backup, true), "the original is back and the backup gone");
+        let id = seen.expect("identity read before the rename");
+        assert_eq!(folder_id(&j.src).as_deref(), Some(id.as_str()), "the rename keeps the identity");
+        // an unrelated folder with files at the same path has another identity
+        let other = j.src.with_file_name("other");
+        fs::rename(&j.src, &other).unwrap();
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        fs::write(j.src.join("blobs").join("x"), b"x").unwrap();
+        assert_ne!(folder_id(&j.src), Some(id));
+        // a failing step before the rename stops the undo there
+        fs::remove_dir_all(&j.src).unwrap();
+        fs::rename(&other, &backup).unwrap();
+        let err = undo_with(&j.src, &backup, false, |_| Err("保存失败".into())).unwrap_err();
+        assert_eq!(err, "保存失败");
+        assert!(backup.is_dir() && !j.src.exists(), "nothing renamed");
+    }
+
+    /// Scenario E (backup already in the Recycle Bin, journal still recording the switch) after the
+    /// app recreated empty folders at the old path: the original comes back from the bin.
+    #[test]
+    fn scenario_e_with_recreated_empty_folders_puts_the_original_back_from_the_bin() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let before = tree_hashes(&j.src);
+        let backup = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap().recycled_backup.unwrap();
+        // the journal as it was at scenario E
+        let mut jn = Journal { src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string(), switch: Some(1), ..Default::default() };
+        write_journal(&journal_path(&j.dst), &jn).unwrap();
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        assert!(switch_open(&j.src, &j.dst));
+        assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::PutBack(backup.clone()));
+        assert_eq!(tree_hashes(&j.src), before, "original back from the bin");
+        assert!(!switch_open(&j.src, &j.dst));
+        // with real files at the old path the original is not assumed to be in the bin
+        jn.switch = Some(1);
+        write_journal(&journal_path(&j.dst), &jn).unwrap();
+        assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::Nothing);
+    }
+
+    /// The folder `.part` files of a `0.1.2` run are set aside to is saved in the journal and listed
+    /// before anything moves: a run cancelled after the move and then resumed still reports it, a
+    /// second set-aside reuses it, and a finished migration whose journal is gone (scenario F) finds
+    /// it by its list.
+    #[test]
+    fn set_aside_files_stay_traceable_across_cancel_resume_and_scenario_f() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        fs::create_dir_all(j.dst.join("blobs")).unwrap();
+        let jp = journal_path(&j.dst);
+        fs::write(&jp, serde_json::to_vec(&serde_json::json!({ "src": j.src.to_string_lossy(), "dst": j.dst.to_string_lossy(), "done": {} })).unwrap()).unwrap();
+        let stale = j.dst.join("blobs").join("real1.part");
+        fs::write(&stale, b"0.1.2 chunk").unwrap();
+        let ctl = Control::default();
+        let n = AtomicUsize::new(0);
+        run(&j, &r, &app, &ctl, &no_probes(), |e| { if matches!(e, Event::Progress(_)) && n.fetch_add(1, Ordering::Relaxed) == 1 { ctl.cancel.store(true, Ordering::Relaxed); } }).unwrap_err();
+        let aside = legacy_parts_dir(&j.dst, 1);
+        assert_eq!(fs::read(aside.join("blobs").join("real1.part")).unwrap(), b"0.1.2 chunk", "moved before the cancel");
+        assert_eq!(load_journal(&jp).unwrap().unwrap().legacy, Some(1), "folder saved in the journal");
+        assert_eq!(read_aside_list(&aside, &j.dst).unwrap(), [r"blobs\real1.part"]);
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert_eq!(fin.set_aside, Some((aside.clone(), 1)), "the resumed run reports the same folder");
+        assert_eq!(set_aside_for(&j.dst), Some((aside, 1)), "found by its list once the journal is gone");
     }
 
     #[test]

@@ -71,11 +71,16 @@ pub struct UndoRecord {
 }
 
 /// Progress of undoing a finished migration (`actions::undo_whole`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UndoStage {
-    /// putting the original folder back has started (it may or may not have landed)
-    FilesStarted,
+    /// putting the original folder back has started (it may or may not have landed). `id` is the
+    /// backup folder's file-system identity (`migrate::folder_id`), saved just before it is renamed
+    /// back: the original counts as landed only if the folder at its path has that identity.
+    FilesStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// the original folder is back at its path; only the environment variable step is left
     FilesDone,
 }
@@ -181,6 +186,12 @@ enum FailAt {
 #[cfg(test)]
 thread_local! {
     static FAIL_AT: std::cell::Cell<Option<FailAt>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make every save on this thread fail (`true`) or work again (`false`), for tests of callers.
+#[cfg(test)]
+pub fn fail_saves(on: bool) {
+    FAIL_AT.with(|f| f.set(on.then_some(FailAt::BeforeReplace)));
 }
 
 fn fail_point(at: FailAt) -> std::io::Result<()> {
@@ -296,13 +307,18 @@ impl Store {
     }
 
     pub fn save(&self) {
+        if let Err(e) = self.try_save() {
+            log::warn!("{e}");
+        }
+    }
+
+    /// [`save`](Self::save), saying whether the data reached the disk. Steps that must not run
+    /// unless their stage is on disk (migration recovery, undo) use this.
+    pub fn try_save(&self) -> Result<(), String> {
         if self.keep_file {
-            log::warn!("not saving: strandline.json could not be read and is kept as it is");
-            return;
+            return Err("strandline.json 读不了，按原样保留，没有写入".into());
         }
-        if let Err(e) = write_json(&self.dir.join("strandline.json"), &self.data) {
-            log::warn!("could not save settings: {e}");
-        }
+        write_json(&self.dir.join("strandline.json"), &self.data).map_err(|e| format!("没能保存 strandline.json：{e}"))
     }
 
     pub fn next_id(&mut self, prefix: &str) -> String {
