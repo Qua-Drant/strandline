@@ -269,8 +269,9 @@ await item('2', '装真软件 Ollama 并迁移它的模型目录，迁移后再�
   };
   const tags = async () => (await (await fetch('http://127.0.0.1:11434/api/tags')).json()).models.map((m) => `${m.name}@${m.digest}`).sort();
   const gen = async () => {
-    const res = await (await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST', body: JSON.stringify({ model: 'smollm:135m', prompt: 'Say hello.', stream: false, options: { num_predict: 12 } }) })).json();
-    return res.response ?? res.error;
+    const resp = await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST', body: JSON.stringify({ model: 'smollm:135m', prompt: 'Say hello.', stream: false, options: { num_predict: 12 } }) });
+    const res = await resp.json();
+    return { ok: resp.ok && !res.error && !!res.response?.length, text: res.response ?? res.error ?? `HTTP ${resp.status}` };
   };
   await serve();
   const pull = run(ollama, ['pull', 'smollm:135m'], { timeout: 900_000 });
@@ -278,7 +279,7 @@ await item('2', '装真软件 Ollama 并迁移它的模型目录，迁移后再�
   const t0 = await tags();
   if (!c.add('ollama pull smollm:135m 成功', t0.length > 0, t0)) return;
   const g0 = await gen();
-  c.add('迁移前 ollama 能推理', g0 && g0.length > 0, g0);
+  c.add('迁移前 ollama 能推理', g0.ok, g0.text);
   const src = path.join(HOME, '.ollama', 'models');
   const dst = path.join(tgt, 'ollama', 'models');
   rm(dst); rm(journalOf(dst));
@@ -309,7 +310,12 @@ await item('2', '装真软件 Ollama 并迁移它的模型目录，迁移后再�
   const t1 = await tags();
   c.add('迁移后启动 Ollama：模型列表与迁移前一致（名称与摘要）', JSON.stringify(t1) === JSON.stringify(t0), t1);
   const g1 = await gen();
-  c.add('迁移后 ollama 能推理', g1 && g1.length > 0 && !/error/i.test(g1), g1);
+  c.add('迁移后 ollama 能推理', g1.ok, g1.text);
+  if (!g1.ok) {
+    const srvLog = fs.existsSync(path.join(OUT, 'ollama-serve.log')) ? fs.readFileSync(path.join(OUT, 'ollama-serve.log'), 'utf8') : '';
+    const warnLine = srvLog.split(/\r?\n/).reverse().find((l) => /bad manifest|corrupt manifests|untrusted/i.test(l));
+    if (warnLine) r.notes.push(`Ollama 服务日志告警：${warnLine}`);
+  }
   const cli = run(ollama, ['list']);
   log('ollama list（迁移后）\n' + cli.out);
   await stopOllama();
@@ -320,7 +326,7 @@ await item('2', '装真软件 Ollama 并迁移它的模型目录，迁移后再�
   await serve();
   c.add('撤销后启动 Ollama：模型列表一致', JSON.stringify(await tags()) === JSON.stringify(t0));
   const g2 = await gen();
-  c.add('撤销后 ollama 能推理', g2 && g2.length > 0 && !/error/i.test(g2), g2);
+  c.add('撤销后 ollama 能推理', g2.ok, g2.text);
   await stopOllama();
   rm(dst);
 });
@@ -417,86 +423,117 @@ function attachVhd(file, letter) {
   return fs.existsSync(`${letter}:\\`);
 }
 function spawnWait(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
-const freeBytes = (l) => Number(pwsh(`(Get-PSDrive ${l}).Free`));
+
+/**
+ * Fill a drive while a migration is actively writing to it: statfsSync is sub-millisecond (unlike
+ * spawning pwsh, which raced with concurrent 10 MB writes), and staged allocations first reserve a
+ * 64 MB cushion so the large filler always succeeds, then top up until < 4 MB remains free.
+ */
+function fillDrive(letter) {
+  const root = `${letter}:\\`;
+  const freeNow = () => { const s = fs.statfsSync(root); return s.bavail * s.bsize; };
+  const freeBefore = freeNow();
+  const files = [];
+  let allocated = 0;
+  for (const [idx, reserveMB] of [[0, 64], [1, 16], [2, 4], [3, 1], [4, 1]]) {
+    const sz = freeNow() - reserveMB * (1 << 20);
+    if (sz <= 0) continue;
+    const f = `${root}filler-${idx}.bin`;
+    const r = run('fsutil', ['file', 'createnew', f, String(sz)]);
+    if (r.code === 0) { files.push(f); allocated += sz; }
+  }
+  const freeAfter = freeNow();
+  return { count: files.length, files, freeBeforeMB: Math.round(freeBefore / (1 << 20)), allocatedMB: Math.round(allocated / (1 << 20)), freeAfterKB: Math.round(freeAfter / 1024) };
+}
 
 await item('4', '用 VHD 模拟目标盘：迁移中写满、迁移中途消失', async (c, r) => {
-  r.method = 'diskpart 建可扩展 VHD 并挂成盘符作为迁移目标。写满：复制到约 20% 时用 fsutil 建大文件占满剩余空间；消失：复制到约 25% 时 diskpart detach vdisk 把盘拔掉。之后清掉占位文件 / 重新挂上（盘符不变），重试迁移并核对哈希。';
+  r.method = 'diskpart 建可扩展 VHD 并挂成盘符作为迁移目标。写满：复制到约 8% 时用 statfsSync + 分级 fsutil 建占位文件占满剩余空间；消失：复制到约 10% 时 diskpart detach vdisk 把盘拔掉。之后清掉占位文件 / 重新挂上（盘符不变），重试迁移并核对哈希。';
   const exe = await ensureNew();
   // 4a: target fills up
   const l1 = freeLetter();
   const v1 = path.join(WORK, 'full.vhdx');
-  makeVhd(v1, 1024, l1);
+  makeVhd(v1, 1100, l1);
   const src = path.join(HOME, 'SLFull'), dst = `${l1}:\\SLFull`;
-  cleanup(src, dst);
-  makeTree(src, { small: 50, smallMB: 10 });
-  const orig = await manifest(src);
-  let app = await App.launch(exe, { label: NEW });
-  await setup(app, ['SLFull']);
-  let { mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLFull');
-  if (!c.add('写满：扫描出迁移计划', mv)) return;
-  let filled = null;
-  const res = await migrate(app, mv.id, dst, {
-    trigger: (st) => {
-      if (!filled && st.pct >= 20) {
-        const free = freeBytes(l1);
-        const fr = run('fsutil', ['file', 'createnew', `${l1}:\\filler.bin`, String(Math.max(free - 64 * 1024, 0))]);
-        filled = { free, code: fr.code, out: fr.out || fr.err, pct: st.pct };
-        log('占满目标盘', filled);
+  try {
+    cleanup(src, dst);
+    makeTree(src, { small: 65, smallMB: 10 });
+    const orig = await manifest(src);
+    const app = await App.launch(exe, { label: NEW });
+    await setup(app, ['SLFull']);
+    let { mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLFull');
+    if (c.add('写满：扫描出迁移计划', mv)) {
+      let filled = null;
+      const res = await migrate(app, mv.id, dst, {
+        trigger: (st) => {
+          if (!filled && st.pct >= 8) {
+            filled = { pct: Number(st.pct.toFixed(1)), ...fillDrive(l1) };
+            log('占满目标盘', { pct: filled.pct, count: filled.count, allocatedMB: filled.allocatedMB, freeAfterKB: filled.freeAfterKB });
+          }
+          return false;
+        },
+      });
+      c.add('写满：在复制中途把目标盘占满', filled && filled.count > 0 && filled.freeAfterKB < 8192, filled ? { pct: filled.pct, allocatedMB: filled.allocatedMB, freeAfterKB: filled.freeAfterKB } : '未触发');
+      c.add('写满：迁移报错停止（不是假装成功）', res.state === 'error', res.message);
+      r.notes.push(`写满时应用的提示：${res.message}`);
+      const s = fsState(src, dst);
+      c.add('写满：原文件夹没动（普通文件夹）', s.srcType === 'dir' && s.backups.length === 0, s);
+      await c.same('写满：原文件夹内容哈希一致', src, orig);
+      c.add('写满：应用没崩溃', pids('strandline.exe').length > 0);
+      for (const f of filled?.files ?? []) rm(f);
+      ({ mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLFull'));
+      if (c.add('写满：腾出空间后重新扫描出迁移计划', mv)) {
+        const res2 = await migrate(app, mv.id, dst);
+        c.add('写满：腾出空间后重试，迁移完成', res2.state === 'done', res2.message);
+        if (res2.state === 'done') { await checkMigrated(c, src, dst, orig, '写满后重试：'); await undoAndCheck(c, app, 'SLFull', src, orig); }
       }
-      return false;
-    },
-  });
-  c.add('写满：在复制中途把目标盘占满', filled && filled.code === 0, filled);
-  c.add('写满：迁移报错停止（不是假装成功）', res.state === 'error', res.message);
-  r.notes.push(`写满时应用的提示：${res.message}`);
-  let s = fsState(src, dst);
-  c.add('写满：原文件夹没动（普通文件夹）', s.srcType === 'dir' && s.backups.length === 0, s);
-  await c.same('写满：原文件夹内容哈希一致', src, orig);
-  c.add('写满：应用没崩溃', pids('strandline.exe').length > 0);
-  rm(`${l1}:\\filler.bin`);
-  ({ mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLFull'));
-  const res2 = await migrate(app, mv.id, dst);
-  c.add('写满：腾出空间后重试，迁移完成', res2.state === 'done', res2.message);
-  if (res2.state === 'done') { await checkMigrated(c, src, dst, orig, '写满后重试：'); await undoAndCheck(c, app, 'SLFull', src, orig); }
-  await app.kill();
-  cleanup(src, dst);
-  detachVhd(v1);
+    }
+    await app.kill();
+  } finally {
+    cleanup(src, dst);
+    detachVhd(v1);
+  }
 
   // 4b: target disappears
   const l2 = freeLetter();
   const v2 = path.join(WORK, 'gone.vhdx');
-  makeVhd(v2, 2048, l2);
+  makeVhd(v2, 2560, l2);
   const src2 = path.join(HOME, 'SLGone'), dst2 = `${l2}:\\SLGone`;
-  cleanup(src2, dst2);
-  makeTree(src2, { small: 80, smallMB: 10 });
-  const orig2 = await manifest(src2);
-  app = await App.launch(exe, { label: NEW });
-  await setup(app, ['SLGone']);
-  ({ mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLGone'));
-  if (!c.add('消失：扫描出迁移计划', mv)) return;
-  let gone = null;
-  const res3 = await migrate(app, mv.id, dst2, {
-    trigger: (st) => {
-      if (!gone && st.pct >= 25) { const d = detachVhd(v2); gone = { pct: st.pct, code: d.code, stillThere: fs.existsSync(`${l2}:\\`) }; log('拔盘', gone); }
-      return false;
-    },
-  });
-  c.add('消失：复制中途把目标盘拔掉', gone && !gone.stillThere, gone);
-  c.add('消失：迁移报错停止', res3.state === 'error', res3.message);
-  r.notes.push(`拔盘时应用的提示：${res3.message}`);
-  s = fsState(src2, dst2);
-  c.add('消失：原文件夹没动（普通文件夹）', s.srcType === 'dir' && s.backups.length === 0, s);
-  await c.same('消失：原文件夹内容哈希一致', src2, orig2);
-  c.add('消失：应用没崩溃', pids('strandline.exe').length > 0);
-  c.add('消失：重新挂上后盘符不变', attachVhd(v2, l2));
-  ({ mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLGone'));
-  const res4 = await migrate(app, mv.id, dst2);
-  const first = res4.events.find((e) => e.state === 'running' && e.pct > 0);
-  c.add('消失：插回后重试，迁移完成', res4.state === 'done', `${res4.message ?? ''} · 首个进度 ${first?.pct?.toFixed(1)}%`);
-  if (res4.state === 'done') { await checkMigrated(c, src2, dst2, orig2, '插回后重试：'); await undoAndCheck(c, app, 'SLGone', src2, orig2); }
-  await app.kill();
-  cleanup(src2, dst2);
-  detachVhd(v2);
+  try {
+    cleanup(src2, dst2);
+    makeTree(src2, { small: 140, smallMB: 10 });
+    const orig2 = await manifest(src2);
+    const app = await App.launch(exe, { label: NEW });
+    await setup(app, ['SLGone']);
+    let { mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLGone');
+    if (c.add('消失：扫描出迁移计划', mv)) {
+      let gone = null;
+      const res3 = await migrate(app, mv.id, dst2, {
+        trigger: (st) => {
+          if (!gone && st.pct >= 10) { const d = detachVhd(v2); gone = { pct: Number(st.pct.toFixed(1)), code: d.code, stillThere: fs.existsSync(`${l2}:\\`) }; log('拔盘', gone); }
+          return false;
+        },
+      });
+      c.add('消失：复制中途把目标盘拔掉', gone && !gone.stillThere, gone);
+      c.add('消失：迁移报错停止', res3.state === 'error', res3.message);
+      r.notes.push(`拔盘时应用的提示：${res3.message}`);
+      const s = fsState(src2, dst2);
+      c.add('消失：原文件夹没动（普通文件夹）', s.srcType === 'dir' && s.backups.length === 0, s);
+      await c.same('消失：原文件夹内容哈希一致', src2, orig2);
+      c.add('消失：应用没崩溃', pids('strandline.exe').length > 0);
+      c.add('消失：重新挂上后盘符不变', attachVhd(v2, l2));
+      ({ mv } = await scanAndFind(app, 'C', (m) => m.name === 'SLGone'));
+      if (c.add('消失：插回后重新扫描出迁移计划', mv)) {
+        const res4 = await migrate(app, mv.id, dst2);
+        const first = res4.events.find((e) => e.state === 'running' && e.pct > 0);
+        c.add('消失：插回后重试，迁移完成', res4.state === 'done', `${res4.message ?? ''} · 首个进度 ${first?.pct?.toFixed(1)}%`);
+        if (res4.state === 'done') { await checkMigrated(c, src2, dst2, orig2, '插回后重试：'); await undoAndCheck(c, app, 'SLGone', src2, orig2); }
+      }
+    }
+    await app.kill();
+  } finally {
+    cleanup(src2, dst2);
+    detachVhd(v2);
+  }
 });
 
 // 5. the key items again under a standard (non-admin) account
@@ -616,19 +653,19 @@ await item('5', '建非管理员账户再跑一遍关键项（安装不提权、
 
     const launchers = [
       {
-        name: 'CreateProcessWithTokenW（加载用户配置文件并授权桌面会话 WinSta0\\Default）',
-        fn: async (port, args) => {
-          const ps1 = writeLaunchScript(port, args);
-          const cmd = `pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`;
-          pwsh(`Add-Type -Path ${q(WIN32_CS)}; [SlWin32]::RunAsUser(${q(user)}, ${q(pass)}, ${q(cmd)}, ${q(JOBS)}, 0) | Out-Null`);
-        },
-      },
-      {
         name: 'Start-Process -Credential（Secondary Logon 加载配置文件）',
         fn: async (port, args) => {
           const ps1 = writeLaunchScript(port, args);
           pwsh(`$c = New-Object System.Management.Automation.PSCredential(${q(user)}, (ConvertTo-SecureString ${q(pass)} -AsPlainText -Force))
             Start-Process pwsh.exe -Credential $c -LoadUserProfile -WorkingDirectory ${q(JOBS)} -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',${q(ps1)}`);
+        },
+      },
+      {
+        name: 'CreateProcessWithTokenW（加载用户配置文件并授权桌面会话 WinSta0\\Default）',
+        fn: async (port, args) => {
+          const ps1 = writeLaunchScript(port, args);
+          const cmd = `pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`;
+          pwsh(`Add-Type -Path ${q(WIN32_CS)}; [SlWin32]::RunAsUser(${q(user)}, ${q(pass)}, ${q(cmd)}, ${q(JOBS)}, 0) | Out-Null`);
         },
       },
       {
