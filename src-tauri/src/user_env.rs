@@ -31,6 +31,9 @@ pub enum EnvUndoOutcome {
 pub enum EnvApply {
     /// written; with any system-wide (`HKLM`) value of the same name that could shadow it
     Written(Option<String>),
+    /// it already pointed at the target (set before, or by the user meanwhile): not written, so
+    /// nothing of this migration's is there for a rollback to take back
+    AlreadyTarget(Option<String>),
     /// the user pointed it somewhere else after the snapshot: left alone
     KeptThirdParty(String),
 }
@@ -321,21 +324,24 @@ fn owner(cur: Option<&EnvVal>, eb: &EnvBackup) -> Owner {
 /// the copy ran (or before a restart finished the migration) is never overwritten.
 ///
 /// A value that already points at `dst` is left exactly as it is (its bytes and its `REG_SZ` /
-/// `REG_EXPAND_SZ` type), so a rollback, which then has nothing to take back, leaves the user's
-/// original value whole.
-pub fn apply_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvApply, String> {
+/// `REG_EXPAND_SZ` type) and reported as `AlreadyTarget`, never as written: the caller then has
+/// nothing to roll back. `before_write` runs just before an actual write (the caller records there
+/// that this migration wrote the variable); its error stops the write.
+pub fn apply_env(env: &dyn EnvStore, eb: &EnvBackup, before_write: impl FnOnce() -> Result<(), String>) -> Result<EnvApply, String> {
     match owner(env.get_user(&eb.name)?.as_ref(), eb) {
         Owner::Other(v) => return Ok(EnvApply::KeptThirdParty(v)),
-        Owner::Ours => return Ok(EnvApply::Written(env.get_system(&eb.name))),
+        Owner::Ours => return Ok(EnvApply::AlreadyTarget(env.get_system(&eb.name))),
         Owner::Unset | Owner::Prior => {}
     }
+    before_write()?;
     let expand_sz = eb.set_to.contains('%');
     env.set_user(&eb.name, &EnvVal { value: eb.set_to.clone(), expand_sz })?;
     Ok(EnvApply::Written(env.get_system(&eb.name)))
 }
 
-/// Take back what [`apply_env`] wrote when an interrupted switch rolls back (`PutBack`): only while
-/// the variable still holds this migration's value. Unset or the old value: nothing to do. Anything
+/// Take back what [`apply_env`] wrote when an interrupted switch rolls back (`PutBack`) — callers
+/// call it only for a migration that recorded an actual write — and only while the variable still
+/// holds this migration's value. Unset or the old value: nothing to do. Anything
 /// else is the user's: kept.
 pub fn rollback_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvUndoOutcome, String> {
     match owner(env.get_user(&eb.name)?.as_ref(), eb) {
@@ -411,7 +417,9 @@ mod tests {
         let orig = EnvVal { value: r"D:\Ollama\models\".into(), expand_sz: true };
         env.set_user(OLLAMA_MODELS_VAR, &orig).unwrap();
         let b = EnvBackup { name: OLLAMA_MODELS_VAR.into(), prev: Some(orig.value.clone()), expand_sz: true, set_to: r"D:\Ollama\models".into(), ..Default::default() };
-        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::Written(None));
+        let mut wrote = false;
+        assert_eq!(apply_env(&env, &b, || { wrote = true; Ok(()) }).unwrap(), EnvApply::AlreadyTarget(None));
+        assert!(!wrote, "reported as not written");
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(orig.clone()), "not rewritten");
         assert_eq!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::Unchanged);
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(orig));
@@ -426,12 +434,12 @@ mod tests {
         let b = eb(Some(r"C:\Users\u\.ollama\models"), r"D:\Ollama\models");
         // the user changed it while the copy ran
         env.set_user(OLLAMA_MODELS_VAR, &val(r"E:\Mine")).unwrap();
-        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::KeptThirdParty(r"E:\Mine".into()));
+        assert_eq!(apply_env(&env, &b, || Ok(())).unwrap(), EnvApply::KeptThirdParty(r"E:\Mine".into()));
         assert_eq!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::KeptThirdParty(r"E:\Mine".into()));
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"E:\Mine")));
         // still the snapshot: written; then rolled back to the snapshot
         env.set_user(OLLAMA_MODELS_VAR, &val(r"C:\Users\u\.ollama\models")).unwrap();
-        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::Written(None));
+        assert_eq!(apply_env(&env, &b, || Ok(())).unwrap(), EnvApply::Written(None));
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"D:\Ollama\models")));
         assert!(matches!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::Restored(_)));
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"C:\Users\u\.ollama\models")));
@@ -441,7 +449,7 @@ mod tests {
         let b2 = eb(None, r"D:\Ollama\models");
         env.remove_user(OLLAMA_MODELS_VAR).unwrap();
         assert_eq!(rollback_env(&env, &b2).unwrap(), EnvUndoOutcome::Unchanged);
-        apply_env(&env, &b2).unwrap();
+        apply_env(&env, &b2, || Ok(())).unwrap();
         assert_eq!(rollback_env(&env, &b2).unwrap(), EnvUndoOutcome::Removed);
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), None);
     }

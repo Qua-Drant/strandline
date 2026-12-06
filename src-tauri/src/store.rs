@@ -118,6 +118,14 @@ pub struct PendingMigration {
     pub prev_env: Option<EnvBackup>,
     #[serde(default, skip_serializing_if = "MigrationStage::is_running")]
     pub stage: MigrationStage,
+    /// this migration is about to write, or wrote, the environment variable (saved before the
+    /// write): only then may a rollback take the value back
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_written: bool,
+    /// the number of its folder for `.part` files of a `0.1.2` run (`migrate::set_aside_at`), saved
+    /// as soon as it is known, so scenario F names exactly this migration's folder
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<u32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

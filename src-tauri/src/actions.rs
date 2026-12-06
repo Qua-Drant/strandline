@@ -185,8 +185,12 @@ fn undo_paths_with(state: &AppState, rec: &UndoRecord, item: Option<&str>) -> Cm
 /// Save how far undoing `receipt_id` got. The next step runs only once this is on disk.
 fn set_undo_stage(state: &AppState, receipt_id: &str, stage: UndoStage) -> CmdResult<()> {
     let mut st = lock(&state.store);
-    if let Some(r) = st.data.undo.get_mut(receipt_id) { r.undo_stage = Some(stage); }
-    st.try_save().map_err(|e| format!("{e}，撤销没有继续，文件都没动过这一步"))
+    let Some(old) = st.data.undo.get_mut(receipt_id).map(|r| r.undo_stage.replace(stage)) else { return Ok(()) };
+    st.try_save().map_err(|e| {
+        // not on disk: not seen by anything after this either
+        if let Some(r) = st.data.undo.get_mut(receipt_id) { r.undo_stage = old; }
+        format!("{e}，撤销没有继续，文件都没动过这一步")
+    })
 }
 
 /// Undo a finished migration in two saved steps: the folder goes back first (its progress saved
@@ -396,8 +400,14 @@ fn record_migration(
 ) -> String {
     let mut base_note = if let Some(eb) = &env_undo {
         match applied.unwrap_or(EnvApply::Written(None)) {
-            EnvApply::Written(sys) => {
-                let mut s = format!("已写入用户环境变量 {}，重启 Ollama 后生效；新下载的模型留在新目录", eb.name);
+            w @ (EnvApply::Written(_) | EnvApply::AlreadyTarget(_)) => {
+                let (EnvApply::Written(sys) | EnvApply::AlreadyTarget(sys)) = &w else { unreachable!() };
+                let sys = sys.clone();
+                let mut s = if matches!(w, EnvApply::Written(_)) {
+                    format!("已写入用户环境变量 {}，重启 Ollama 后生效；新下载的模型留在新目录", eb.name)
+                } else {
+                    format!("用户环境变量 {} 本来就指向新目录，保持原样，重启 Ollama 后生效；新下载的模型留在新目录", eb.name)
+                };
                 if let Some(sys_v) = sys {
                     s.push_str(&format!("（注意：系统级环境变量中也设有 {}={sys_v}，若未生效请检查系统环境变量）", eb.name));
                 }
@@ -441,11 +451,23 @@ fn same_job(a: &PendingMigration, b: &PendingMigration) -> bool {
 /// Save `p` (with its new stage) in place of the pending entry for the same job, before the step
 /// that stage stands for runs.
 fn save_pending(st: &mut Store, p: &PendingMigration) -> Result<(), String> {
-    match st.data.migrating.iter_mut().find(|x| same_job(x, p)) {
-        Some(x) => *x = p.clone(),
-        None => st.data.migrating.push(p.clone()),
+    let p = p.clone();
+    update_pending(st, &p.clone(), move |x| *x = p)
+}
+
+/// Change the pending entry for `key`'s job (added if missing) and save it. A change that does not
+/// reach the disk is undone in memory too, so no later step sees a stage that is not saved.
+fn update_pending(st: &mut Store, key: &PendingMigration, f: impl FnOnce(&mut PendingMigration)) -> Result<(), String> {
+    let before = st.data.migrating.clone();
+    match st.data.migrating.iter_mut().find(|x| same_job(x, key)) {
+        Some(x) => f(x),
+        None => {
+            let mut x = key.clone();
+            f(&mut x);
+            st.data.migrating.push(x);
+        }
     }
-    st.try_save()
+    st.try_save().inspect_err(|_| st.data.migrating = before)
 }
 
 fn drop_pending(st: &mut Store, p: &PendingMigration) {
@@ -479,14 +501,14 @@ fn settle_pending(st: &mut Store, mut p: PendingMigration, found: Option<Result<
             // before that was saved: the variable may still point at the copy
             Ok(Recovery::Nothing) => {
                 let back = fs_is_real_dir(&src);
-                if p.prev_env.is_none() || !back {
+                if p.prev_env.is_none() || !p.env_written || !back {
                     drop_pending(st, &p);
                     return;
                 }
                 p.stage = MigrationStage::RollbackEnv;
             }
         }
-        if p.prev_env.is_none() && p.stage == MigrationStage::RollbackEnv {
+        if (p.prev_env.is_none() || !p.env_written) && p.stage == MigrationStage::RollbackEnv {
             drop_pending(st, &p);
             return;
         }
@@ -500,7 +522,8 @@ fn settle_pending(st: &mut Store, mut p: PendingMigration, found: Option<Result<
     match p.stage.clone() {
         MigrationStage::Running => {}
         MigrationStage::RollbackEnv => {
-            let Some(eb) = &p.prev_env else { drop_pending(st, &p); return };
+            // only a value this migration wrote is taken back
+            let Some(eb) = p.prev_env.as_ref().filter(|_| p.env_written) else { drop_pending(st, &p); return };
             match user_env::rollback_env(&*env_for(eb.target), eb) {
                 Ok(EnvUndoOutcome::KeptThirdParty(v)) => {
                     st.log(note(format!("迁移被打断：{name} 的环境变量未改动"), format!("用户环境变量 {} 当前指向其他位置（{v}），不是这次迁移写入的，没有改动", eb.name)));
@@ -516,7 +539,10 @@ fn settle_pending(st: &mut Store, mut p: PendingMigration, found: Option<Result<
         MigrationStage::Record { backup } => {
             let applied = match &p.prev_env {
                 None => Ok(None),
-                Some(eb) => user_env::apply_env(&*env_for(eb.target), eb).map(Some),
+                Some(eb) => {
+                    let key = p.clone();
+                    user_env::apply_env(&*env_for(eb.target), eb, || update_pending(st, &key, |x| x.env_written = true)).map(Some)
+                }
             };
             match applied {
                 Err(e) => {
@@ -526,7 +552,7 @@ fn settle_pending(st: &mut Store, mut p: PendingMigration, found: Option<Result<
                 Ok(applied) => {
                     let linked = p.link.unwrap_or(true);
                     let mut extra = "上次迁移在收尾时被打断，已补上记录".to_string();
-                    if let Some(n) = set_aside_note(&migrate::set_aside_for(&dst)) { extra = format!("{extra}；{n}"); }
+                    if let Some(n) = set_aside_note(&p.aside.and_then(|n| migrate::set_aside_at(&dst, n))) { extra = format!("{extra}；{n}"); }
                     record_migration(st, &p.move_id, &src, &dst, Path::new(&backup), true, recycle::size_on_disk(&dst), linked, p.prev_env.clone(), applied, Some(&extra));
                     drop_pending(st, &p);
                 }
@@ -607,10 +633,9 @@ fn prepare_migration_with(
     let prev_env = user_env::preflight_env(&*env_for(target), target, move_id, &src, &dst)?;
     let pending = PendingMigration { prev_env, ..key };
     {
+        // nothing starts until the record that start-up recovery relies on is on disk
         let mut st = lock(&state.store);
-        drop_pending(&mut st, &pending);
-        st.data.migrating.push(pending.clone());
-        st.save();
+        save_pending(&mut st, &pending).map_err(|e| format!("{e}。迁移没有开始，什么都没动"))?;
     }
     Ok((job, roots, app_dir, pending, total_bytes))
 }
@@ -632,10 +657,11 @@ fn execute_migration_with(
     let env_ours = std::sync::atomic::AtomicBool::new(false);
     let apply = || -> Result<(), String> {
         let Some(eb) = &pending.prev_env else { return Ok(()) };
-        match user_env::apply_env(&*env_for(eb.target), eb)? {
+        // the write is recorded (on disk) before it happens, and only an actual write is ours
+        let mark = || update_pending(&mut lock(&state.store), pending, |x| x.env_written = true);
+        match user_env::apply_env(&*env_for(eb.target), eb, || { mark()?; env_ours.store(true, Ordering::Relaxed); Ok(()) })? {
             EnvApply::KeptThirdParty(v) => Err(format!("迁移期间用户环境变量 {} 被改成了 {v}，为免覆盖你的设置，这次迁移没有完成，原文件夹已放回原处，新位置的副本保留", eb.name)),
             w => {
-                env_ours.store(true, Ordering::Relaxed);
                 *lock(&applied_cell) = Some(w);
                 Ok(())
             }
@@ -643,12 +669,15 @@ fn execute_migration_with(
     };
     let revert = || -> Result<(), String> {
         let Some(eb) = &pending.prev_env else { return Ok(()) };
+        // a value this run did not write (it already pointed at the target) is left alone
+        if !env_ours.load(Ordering::Relaxed) { return Ok(()); }
         user_env::rollback_env(&*env_for(eb.target), eb)?;
         env_ours.store(false, Ordering::Relaxed);
         Ok(())
     };
-    let commit = pending.prev_env.as_ref().map(|_| migrate::Commit { apply: &apply, revert: &revert });
-    let res = migrate::run_with_commit(job, roots, app_dir, ctl, probes, on_event, commit.as_ref());
+    let aside = |n: u32| update_pending(&mut lock(&state.store), pending, |x| x.aside = Some(n));
+    let commit = migrate::Commit { apply: &apply, revert: &revert, aside: &aside };
+    let res = migrate::run_with_commit(job, roots, app_dir, ctl, probes, on_event, Some(&commit));
     if res.is_ok() {
         forget_in_scan(state, std::slice::from_ref(&job.src));
     }
@@ -661,7 +690,7 @@ fn execute_migration_with(
             // the folders were left mid-switch: start-up recovery puts them right
         } else if env_ours.load(Ordering::Relaxed) {
             // the folders are back but the variable could not be taken back: retried at start-up
-            let _ = save_pending(&mut st, &PendingMigration { stage: MigrationStage::RollbackEnv, ..pending.clone() });
+            let _ = update_pending(&mut st, pending, |x| x.stage = MigrationStage::RollbackEnv);
         } else {
             drop_pending(&mut st, pending);
         }
@@ -997,6 +1026,7 @@ mod tests {
                 dst: dst.to_string_lossy().to_string(),
                 link: Some(false),
                 prev_env: Some(EnvBackup { name: OLLAMA_MODELS_VAR.into(), prev: None, expand_sz: false, set_to: dst.to_string_lossy().to_string(), ..Default::default() }),
+                env_written: true,
                 ..Default::default()
             });
             recover_migrations(&mut st);
@@ -1018,6 +1048,7 @@ mod tests {
                 dst: dst.to_string_lossy().to_string(),
                 link: Some(false),
                 prev_env: Some(EnvBackup { name: OLLAMA_MODELS_VAR.into(), prev: None, expand_sz: false, set_to: dst.to_string_lossy().to_string(), ..Default::default() }),
+                env_written: true,
                 ..Default::default()
             });
             recover_migrations(&mut st);
@@ -1077,6 +1108,8 @@ mod tests {
             dst: dst.to_string_lossy().to_string(),
             link: Some(false),
             prev_env: Some(EnvBackup { name: crate::user_env::OLLAMA_MODELS_VAR.into(), prev: prev.map(String::from), set_to: dst.to_string_lossy().to_string(), ..Default::default() }),
+            // the run got as far as writing the variable
+            env_written: true,
             ..Default::default()
         }
     }
@@ -1255,6 +1288,7 @@ mod tests {
         crate::store::fail_saves(true);
         recover_migrations_with(&mut st, &env.resolver());
         crate::store::fail_saves(false);
+        assert_eq!(st.data.migrating[0].stage, MigrationStage::Running, "an unsaved stage is not left in memory either");
         assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(ours), "not rolled back before the stage is on disk");
         assert_eq!(Store::open(app_dir.clone()).data.migrating.len(), 1, "entry still on disk");
         recover_migrations_with(&mut st, &env.resolver());
@@ -1272,6 +1306,76 @@ mod tests {
         recover_migrations_with(&mut st, &env.resolver());
         assert_eq!(st.data.migrating.len(), 1, "kept for the next try");
         assert!(backup.is_dir());
+    }
+
+    /// r4 item 1: scenario F names exactly this migration's set-aside folder (saved in its pending
+    /// entry), not an earlier one for the same target.
+    #[test]
+    fn scenario_f_names_this_migrations_set_aside_folder() {
+        let dir = crate::testutil::tmp();
+        let (r, app_dir, state) = scanned_state(&dir);
+        let env = Flaky::new(&app_dir);
+        let src = r.user.join(".ollama").join("models");
+        let dst = r.drive.join("_moved").join("Ollama").join("models");
+        let probes = Probes { free_bytes: &|_| u64::MAX, running: &|_| false };
+        migrate::run(&Job { src: src.clone(), dst: dst.clone(), link: false, verify: false, apps: vec![], app_label: String::new() }, &r, &app_dir, &Control::default(), &probes, |_| {}).unwrap();
+        // two set-aside folders for this target: an earlier migration's (1) and this one's (2)
+        for (n, name) in [(1, ".models.strandline-legacy-parts"), (2, ".models.strandline-legacy-parts2")] {
+            let d = dst.with_file_name(name);
+            std::fs::create_dir_all(d.join("blobs")).unwrap();
+            std::fs::write(d.join("blobs").join(format!("r{n}.part")), b"x").unwrap();
+            std::fs::write(d.join(".strandline-set-aside.txt"), format!("{}\nblobs\\r{n}.part\n", dst.display())).unwrap();
+        }
+        let mut st = lock(&state.store);
+        st.data.migrating.push(PendingMigration { aside: Some(2), ..ollama_pending(&src, &dst, None) });
+        recover_migrations_with(&mut st, &env.resolver());
+        let detail = st.data.activity.iter().find(|e| e.kind == "move").unwrap().detail.clone();
+        assert!(detail.contains("strandline-legacy-parts2"), "{detail}");
+    }
+
+    /// r4 item 2: a migration does not start unless its pending entry is on disk.
+    #[test]
+    fn a_migration_whose_pending_entry_cannot_be_saved_does_not_start() {
+        let dir = crate::testutil::tmp();
+        let (r, app_dir, state) = scanned_state(&dir);
+        let src = r.user.join(".ollama").join("models");
+        let dst = r.drive.join("_moved").join("Ollama").join("models");
+        crate::store::fail_saves(true);
+        let res = prepare_migration_with(&state, "m_ollama", &dst.to_string_lossy(), MigrateOptions { link: false, verify: false }, &|_| u64::MAX, &files(&app_dir));
+        crate::store::fail_saves(false);
+        let err = res.err().expect("refused");
+        assert!(err.contains("迁移没有开始"), "{err}");
+        assert!(lock(&state.store).data.migrating.is_empty() && src.is_dir() && !dst.exists());
+    }
+
+    /// r4 item 3: a value the user set to the target themselves while the copy ran is not this
+    /// migration's: neither a rollback in the run nor start-up recovery removes it.
+    #[test]
+    fn a_target_value_the_user_set_meanwhile_is_never_rolled_back() {
+        use crate::user_env::{EnvVal, OLLAMA_MODELS_VAR};
+        let dir = crate::testutil::tmp();
+        let (r, app_dir, state) = scanned_state(&dir);
+        let env = Flaky::new(&app_dir);
+        let src = r.user.join(".ollama").join("models");
+        let dst = r.drive.join("_moved").join("Ollama").join("models");
+        let resolve = env.resolver();
+        let (job, roots, app, pending, _) = prepare_migration_with(&state, "m_ollama", &dst.to_string_lossy(), MigrateOptions { link: false, verify: false }, &|_| u64::MAX, &resolve).unwrap();
+        let theirs = EnvVal { value: format!("{}\\", dst.display()), expand_sz: true };
+        env.set_user(OLLAMA_MODELS_VAR, &theirs).unwrap();
+        migrate::fail_journal_removal(true);
+        let probes = Probes { free_bytes: &|_| u64::MAX, running: &|_| false };
+        let err = execute_migration_with(&state, &job, &roots, &app, &pending, &Control::default(), &probes, &resolve, |_| {}).unwrap_err();
+        migrate::fail_journal_removal(false);
+        assert!(err.contains("删不掉迁移日志"), "{err}");
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(theirs.clone()), "not removed by the run's rollback");
+        assert!(lock(&state.store).data.migrating.is_empty(), "nothing of ours left to take back");
+        // start-up recovery of a run that never wrote it leaves it too
+        let mut st = lock(&state.store);
+        st.data.migrating.push(PendingMigration { env_written: false, ..ollama_pending(&src, &dst, None) });
+        recover_migrations_with(&mut st, &env.resolver());
+        assert!(st.data.migrating.is_empty());
+        drop(st);
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(theirs));
     }
 
     /// r3 item 2: a run that fails after writing the variable and cannot take it back (the journal

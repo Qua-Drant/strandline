@@ -101,6 +101,10 @@ pub struct Commit<'a> {
     pub apply: &'a dyn Fn() -> Result<(), String>,
     /// takes back what `apply` did when the migration is rolled back after it
     pub revert: &'a dyn Fn() -> Result<(), String>,
+    /// told the number of this migration's set-aside folder (`.part` files of a `0.1.2` run) as soon
+    /// as it is known, well before the journal that records it is removed, so a caller can keep it
+    /// for a migration whose journal is gone (scenario F, `set_aside_at`); an error stops the run
+    pub aside: &'a dyn Fn(u32) -> Result<(), String>,
 }
 
 /// Environment probes, injectable for tests.
@@ -327,7 +331,7 @@ fn legacy_parts_dir(dst: &Path, n: u32) -> PathBuf {
 
 /// The list inside a set-aside folder: the target's path on the first line, then each file's path
 /// relative to the target. Written before the files move, so the folder can be found again (also
-/// after the journal is gone, `set_aside_for`) and says what it holds.
+/// after the journal is gone, `set_aside_at`) and says what it holds.
 const ASIDE_LIST: &str = ".strandline-set-aside.txt";
 
 fn write_aside_list(dir: &Path, dst: &Path, rels: &[String]) -> Result<(), String> {
@@ -399,16 +403,10 @@ fn aside_report(dir: PathBuf, dst: &Path) -> Option<(PathBuf, usize)> {
     (n > 0).then_some((dir, n))
 }
 
-/// Where `.part` files of a `0.1.2` run were set aside for the migration to `dst`, found by the list
-/// inside the folder (for a migration whose journal is already gone, scenario F).
-pub fn set_aside_for(dst: &Path) -> Option<(PathBuf, usize)> {
-    let name = dst.file_name()?.to_string_lossy().to_lowercase();
-    let prefix = format!(".{name}.strandline-legacy-parts");
-    let mut dirs: Vec<PathBuf> = fs::read_dir(dst.parent()?).ok()?.flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
-        .map(|e| e.path()).filter(|p| p.is_dir() && !is_reparse(p)).collect();
-    dirs.sort();
-    dirs.into_iter().find_map(|d| aside_report(d, dst))
+/// The set-aside folder number `n` of the migration to `dst` (as `Commit::aside` was told it) and
+/// how many of its listed files it still holds, for a migration whose journal is already gone.
+pub fn set_aside_at(dst: &Path, n: u32) -> Option<(PathBuf, usize)> {
+    aside_report(legacy_parts_dir(dst, n), dst)
 }
 
 /// Remove what an interrupted run left in its own folder for temporary files: files named
@@ -859,6 +857,9 @@ pub fn run_with_commit(
             set_aside_legacy_parts(dst, &stale, &mut journal, &jpath).map_err(|e| format!("{e}。原文件夹没动"))?;
         }
     }
+    if let (Some(c), Some(n)) = (commit, journal.legacy) {
+        (c.aside)(n).map_err(|e| format!("{e}。原文件夹没动"))?;
+    }
 
     let parts = own_parts_dir(dst, &mut journal)?;
     // however this run ends (short of a hard kill), its folder for temporary files goes if empty
@@ -1216,10 +1217,19 @@ pub fn recover_for(src: &Path, dst: &Path, expect_link: bool) -> Result<Recovery
             Err(e) if e.starts_with("回收站里找不到") => false,
             Err(e) => return Err(format!("上次迁移在切换时被打断，没能确认原文件夹 {} 是否在回收站里（{e}），没有动任何文件，下次启动会再试", backup.display())),
         };
-        if !(in_bin && has_only_empty_dirs(src)) {
+        // the folder at the old path is the original when it still holds every file the journal
+        // recorded (the rename never happened; a backup of that name in the bin is an older one)
+        let holds_original = !j.done.is_empty() && j.done.iter().all(|(k, (len, _))| fs::metadata(k.under(src)).is_ok_and(|m| m.is_file() && m.len() == *len));
+        if !in_bin || holds_original {
             j.switch = None;
             let _ = write_journal(&jpath, j);
             return Ok(Recovery::Nothing);
+        }
+        // the original is in the bin and something new is at its path: a conflict for the user,
+        // with the switch kept on record so nothing is decided until it is resolved
+        if !has_only_empty_dirs(src) {
+            return Err(format!("上次迁移在切换时被打断，原文件夹已在回收站里（原位置 {}）。原路径 {} 里又有了新内容（可能是应用重新建的），为免覆盖任何一边，没有自动还原，新位置的副本保留。请先退出相关应用，把 {} 改名或移到别处，然后重启 Strandline 或重试：会先把原文件夹从回收站放回，再接着迁移",
+                backup.display(), src.display(), src.display()));
         }
     }
     put_back_original(src, dst, &backup)?;
@@ -2363,7 +2373,7 @@ mod tests {
         let before = tree_hashes(&j.src);
         let fail_hook = || Err("模拟写环境变量失败".to_string());
         let revert = || Ok(());
-        let err = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &fail_hook, revert: &revert }))
+        let err = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &fail_hook, revert: &revert, aside: &|_| Ok(()) }))
             .expect_err("commit hook failure at 99.9% must fail the migration");
         assert!(err.contains("模拟写环境变量失败"), "{err}");
         assert!(j.src.is_dir() && !is_reparse(&j.src), "original folder restored from Recycle Bin to src");
@@ -2399,7 +2409,7 @@ mod tests {
         let apply = || { applied.fetch_add(1, Ordering::Relaxed); Ok(()) };
         let revert = || { reverted.fetch_add(1, Ordering::Relaxed); Ok(()) };
         FAIL_AT.with(|f| f.set(Some(FailAt::RemoveJournal)));
-        let res = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &apply, revert: &revert }));
+        let res = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &apply, revert: &revert, aside: &|_| Ok(()) }));
         FAIL_AT.with(|f| f.set(None));
         let err = res.expect_err("must not report done");
         assert!(err.contains("删不掉迁移日志"), "{err}");
@@ -2458,10 +2468,30 @@ mod tests {
         assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::PutBack(backup.clone()));
         assert_eq!(tree_hashes(&j.src), before, "original back from the bin");
         assert!(!switch_open(&j.src, &j.dst));
-        // with real files at the old path the original is not assumed to be in the bin
+        // with new files at the old path and the original in the bin: a conflict that keeps the switch
+        let backup = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap().recycled_backup.unwrap();
         jn.switch = Some(1);
         write_journal(&journal_path(&j.dst), &jn).unwrap();
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        fs::write(j.src.join("blobs").join("new.bin"), b"new").unwrap();
+        let err = recover_for(&j.src, &j.dst, false).expect_err("conflict");
+        assert!(err.contains("回收站") && err.contains(&j.src.display().to_string()), "{err}");
+        assert!(switch_open(&j.src, &j.dst), "the switch stays on record");
+        assert!(recycle::in_bin(&backup).is_ok(), "the original stays in the bin");
+        assert_eq!(fs::read(j.src.join("blobs").join("new.bin")).unwrap(), b"new");
+        // the rename never happened (the old path holds every journaled file) while an older backup
+        // of that name lies in the bin: the switch is simply over
+        fs::remove_dir_all(&j.src).unwrap();
+        assert!(recycle::restore(std::slice::from_ref(&backup)).unwrap().is_empty());
+        fs::rename(&backup, &j.src).unwrap();
+        assert_eq!(tree_hashes(&j.src), before);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("x"), b"older").unwrap();
+        assert!(recycle::recycle(std::slice::from_ref(&backup), &r, &app).skipped.is_empty());
+        let done: BTreeMap<RelKey, (u64, String)> = tree_hashes(&j.src).keys().map(|k| (RelKey::parse(k).unwrap(), (fs::metadata(j.src.join(k)).unwrap().len(), String::new()))).collect();
+        write_journal(&journal_path(&j.dst), &Journal { done, switch: Some(1), ..jn }).unwrap();
         assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::Nothing);
+        assert!(!switch_open(&j.src, &j.dst));
     }
 
     /// The folder `.part` files of a `0.1.2` run are set aside to is saved in the journal and listed
@@ -2484,9 +2514,12 @@ mod tests {
         assert_eq!(fs::read(aside.join("blobs").join("real1.part")).unwrap(), b"0.1.2 chunk", "moved before the cancel");
         assert_eq!(load_journal(&jp).unwrap().unwrap().legacy, Some(1), "folder saved in the journal");
         assert_eq!(read_aside_list(&aside, &j.dst).unwrap(), [r"blobs\real1.part"]);
-        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        let told = std::sync::Mutex::new(Vec::new());
+        let aside_hook = |n: u32| { told.lock().unwrap().push(n); Ok(()) };
+        let fin = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &|| Ok(()), revert: &|| Ok(()), aside: &aside_hook })).unwrap();
+        assert_eq!(*told.lock().unwrap(), [1], "the caller is told the folder before the journal goes");
         assert_eq!(fin.set_aside, Some((aside.clone(), 1)), "the resumed run reports the same folder");
-        assert_eq!(set_aside_for(&j.dst), Some((aside, 1)), "found by its list once the journal is gone");
+        assert_eq!(set_aside_at(&j.dst, 1), Some((aside, 1)), "found by its number once the journal is gone");
     }
 
     #[test]
