@@ -95,7 +95,7 @@ npm run dev        # http://localhost:5173, runs in the browser with mock data
 > The installer is not code-signed yet, so Windows may warn about an unknown publisher. Compare its hash with `SHA256SUMS.txt` from the release before running it:
 >
 > ```powershell
-> Get-FileHash .\Strandline_v0.1.3_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Strandline_v0.1.4_x64-setup.exe -Algorithm SHA256
 > ```
 
 Want to try cleaning and migration without touching real files? Use the sandbox:
@@ -111,7 +111,7 @@ Then set *Settings › 扫描 › 扫描范围* to the full path of `sandbox\dem
 
 The current version is a pre-release and we are looking for people to try it on real machines. Feedback we want most:
 
-- **Migrating a real, large folder** — WeChat files, Ollama models, WSL, a Docker disk or a big folder of your own; afterwards open the program that uses it and check the data is all there and new files land on the new drive;
+- **Migrating a real, large folder** — WeChat files, Ollama models (moves the folder and sets `OLLAMA_MODELS`; restart Ollama after migrating or undoing), WSL, a Docker disk or a big folder of your own; afterwards open the program that uses it and check the data is all there and new files land on the new drive;
 - **Undo** — undo a clean-up, and move a migrated folder back: do the files return where they were?
 - **SmartScreen / antivirus** — the installer is not signed; note any prompt you get when downloading, installing, running or migrating, and which antivirus you use;
 - **Windows 10** — does installing, scanning and migrating work?

@@ -9,8 +9,8 @@ import path from 'node:path';
 
 export const OUT = path.resolve(process.env.RD_OUT ?? 'rd-out');
 export const WIN32_CS = path.join(import.meta.dirname, 'win32.cs');
-fs.mkdirSync(OUT, { recursive: true });
 const RUN_LOG = path.join(OUT, 'run.log');
+const ensureOut = () => fs.mkdirSync(OUT, { recursive: true });
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tick = () => new Promise((r) => setImmediate(r));
@@ -18,12 +18,13 @@ const tick = () => new Promise((r) => setImmediate(r));
 let itemLog = null;
 export function setItemLog(file) { itemLog = file ? path.join(OUT, file) : null; }
 export function log(...a) {
+  ensureOut();
   const line = `[${new Date().toISOString().slice(11, 23)}] ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}`;
   console.log(line);
   fs.appendFileSync(RUN_LOG, line + '\n');
   if (itemLog) fs.appendFileSync(itemLog, line + '\n');
 }
-export function saveJson(name, v) { fs.writeFileSync(path.join(OUT, name), JSON.stringify(v, null, 2)); }
+export function saveJson(name, v) { ensureOut(); fs.writeFileSync(path.join(OUT, name), JSON.stringify(v, null, 2)); }
 
 /** A step that cannot be done on a GitHub-hosted runner (permissions, drivers, GUI…). */
 export class CloudLimit extends Error {}
@@ -72,7 +73,10 @@ const WV2_EDGE_KEY = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge';
 const WV2_ARGS_KEY = `${WV2_EDGE_KEY}\\WebView2\\AdditionalBrowserArguments`;
 const WV2_WOW_ARGS_KEY = 'HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments';
 
+let wv2PolicySet = false;
+
 export function setWebView2DebugPort(port) {
+  wv2PolicySet = true;
   const args = `--remote-debugging-port=${port} --remote-allow-origins=*`;
   run('reg', ['add', WV2_EDGE_KEY, '/v', 'RemoteDebuggingAllowed', '/t', 'REG_DWORD', '/d', '1', '/f']);
   for (const key of [WV2_ARGS_KEY, WV2_WOW_ARGS_KEY]) {
@@ -83,10 +87,15 @@ export function setWebView2DebugPort(port) {
 }
 
 export function clearWebView2DebugPort() {
+  if (!wv2PolicySet) return;
+  wv2PolicySet = false;
   for (const key of [WV2_ARGS_KEY, WV2_WOW_ARGS_KEY]) run('reg', ['delete', key, '/f']);
   run('reg', ['delete', WV2_EDGE_KEY, '/v', 'RemoteDebuggingAllowed', '/f']);
 }
 process.on('exit', clearWebView2DebugPort);
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { clearWebView2DebugPort(); process.exit(130); });
+}
 
 export function diagWebView2(port) {
   return pwsh(`
@@ -208,6 +217,7 @@ export class App {
 
   async shot(name) {
     try {
+      ensureOut();
       const r = await this.send('Page.captureScreenshot', { format: 'png' });
       fs.writeFileSync(path.join(OUT, name), Buffer.from(r.data, 'base64'));
     } catch (e) { log(`截图 ${name} 失败：${e.message}`); }
@@ -229,9 +239,11 @@ export class App {
  * `{ pct, state }`; when it returns true the app is hard-killed on the spot (a forced exit at that
  * point of the migration) and `{ killed: true }` comes back.
  */
-export async function migrate(app, moveId, to, { trigger, onPaused, timeout = 1_200_000 } = {}) {
+export async function migrate(app, mvOrId, to, { link, trigger, onPaused, timeout = 1_200_000 } = {}) {
+  const moveId = typeof mvOrId === 'object' && mvOrId !== null ? mvOrId.id : mvOrId;
+  const useLink = link !== undefined ? Boolean(link) : (typeof mvOrId === 'object' && mvOrId !== null && 'link' in mvOrId ? Boolean(mvOrId.link) : true);
   await app.events();
-  await app.invoke('start_migration', { moveId, to, opts: { link: true, verify: true } });
+  await app.invoke('start_migration', { moveId, to, opts: { link: useLink, verify: true } });
   const st = { pct: 0, state: 'running', maxPct: 0, message: null, events: [] };
   let finished = null;
   let polling = true;

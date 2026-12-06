@@ -95,7 +95,7 @@ npm run dev        # http://localhost:5173，浏览器里跑，同样是模拟�
 > 安装包暂未做代码签名，Windows 可能提示「未知发布者」。可以先核对 Release 里 `SHA256SUMS.txt` 的校验值再运行：
 >
 > ```powershell
-> Get-FileHash .\Strandline_v0.1.3_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\Strandline_v0.1.4_x64-setup.exe -Algorithm SHA256
 > ```
 
 想试清理和迁移又不想碰真实文件？用沙盒：
@@ -111,7 +111,7 @@ npm run desktop    # 需要 Rust（stable-msvc）+ VS C++ 生成工具
 
 现在的版本是预发布版，正在找人在真机上试用。最想要反馈的是这几项：
 
-- **真实大目录迁移**：微信文件、Ollama 模型、WSL、Docker 磁盘或自己的大文件夹，迁移后打开原来的程序用一用，看数据都在、新文件写到新盘；
+- **真实大目录迁移**：微信文件、Ollama 模型（移动普通目录并写入用户环境变量 `OLLAMA_MODELS`，迁移或搬回后重启 Ollama 生效）、WSL、Docker 磁盘或自己的大文件夹，迁移后打开原来的程序用一用，看数据都在、新文件写到新盘；
 - **撤销**：清理后撤销、迁移后「搬回」，文件是否回到原处；
 - **SmartScreen / 杀毒软件拦截**：安装包未签名，记下下载、安装、运行、迁移时出现的提示和用的杀软；
 - **Windows 10**：安装、扫描、迁移是否正常；

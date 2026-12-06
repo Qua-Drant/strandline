@@ -18,13 +18,18 @@ import {
   killImages, linksTo, log, makeTree, manifest, migrate, pids, pwsh, q, rm, run, saveJson, scanAndFind, setItemLog, sleep, unlink, download,
 } from './lib.mjs';
 
+if (process.env.GITHUB_ACTIONS !== 'true' && process.env.RD_DISPOSABLE !== '1') {
+  console.error('拒绝运行：tools/realdevice/run.mjs 仅限一次性测试机执行（需 GITHUB_ACTIONS=true 或显式设置 RD_DISPOSABLE=1）。');
+  process.exit(1);
+}
+
 const [OLD_SETUP, NEW_SETUP] = process.argv.slice(2).map((p) => path.resolve(p));
 const OLD = process.env.RD_OLD ?? 'v0.1.2';
-const NEW = process.env.RD_NEW ?? 'v0.1.3';
+const NEW = process.env.RD_NEW ?? 'v0.1.4';
 const ver = (v) => v.replace(/^v/, '');
 const ITEMS = (process.env.RD_ITEMS ?? '1,2,3,4,5').split(',').map((s) => s.trim());
 const HOME = os.homedir();
-const APPDATA_DIR = path.join(process.env.APPDATA, 'Strandline');
+const APPDATA_DIR = path.join(process.env.APPDATA ?? path.join(HOME, 'AppData', 'Roaming'), 'Strandline');
 const WORK = 'C:\\sl-rd-work';
 fs.mkdirSync(WORK, { recursive: true });
 run('icacls', [WORK, '/grant', '*S-1-5-11:(OI)(CI)F', '/Q']);
@@ -249,86 +254,122 @@ await item('1', `静默安装 ${OLD} → 覆盖升级到 ${NEW} → 卸载（设
 });
 
 // 2. a real program: Ollama's model folder
+const OLLAMA_URL = 'https://github.com/ollama/ollama/releases/download/v0.40.21/OllamaSetup.exe';
+const OLLAMA_SHA256 = '613c3d713a2b2e40a24782a96a36748260e147c847d7be2d38a1666752db5cd2';
+
 await item('2', '装真软件 Ollama 并迁移它的模型目录，迁移后再启动确认可用', async (c, r) => {
-  r.method = '用官方 OllamaSetup.exe 静默安装 Ollama，ollama pull 一个小模型（smollm:135m），用已安装的 Strandline 迁移 %USERPROFILE%\\.ollama\\models（应用内置的「Ollama 模型」迁移计划），迁移后与撤销后各启动一次 ollama 列模型并推理。';
+  r.method = '从官方 GitHub Release 下载固定版本 Ollama v0.40.21 安装包并校验 SHA-256 后静默安装，ollama pull 小模型（smollm:135m），用已安装的 Strandline 迁移 %USERPROFILE%\\.ollama\\models（直接移动普通目录并写 HKCU\\Environment\\OLLAMA_MODELS），迁移后与撤销后各按实时用户环境变量重启 ollama 列模型并推理。';
   const exe = await ensureNew();
   const tgt = targetRoot();
-  const setupFile = await download('https://ollama.com/download/OllamaSetup.exe', path.join(WORK, 'OllamaSetup.exe'));
-  const ri = run(setupFile, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'], { timeout: 900_000 });
-  await sleep(3000);
-  const ollama = path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe');
-  if (!c.add('Ollama 静默安装', fs.existsSync(ollama), { code: ri.code, ollama })) return;
-  const stopOllama = () => killImages(['ollama app.exe', 'ollama.exe', 'ollama_llama_server.exe']);
-  const serve = async () => {
-    await stopOllama();
-    const { spawn } = await import('node:child_process');
-    const logf = fs.openSync(path.join(OUT, 'ollama-serve.log'), 'a');
-    spawn(ollama, ['serve'], { detached: true, stdio: ['ignore', logf, logf] }).unref();
-    for (let i = 0; i < 60; i++) { try { if ((await fetch('http://127.0.0.1:11434/api/version')).ok) return; } catch { /* starting */ } await sleep(500); }
-    throw new Error('ollama serve 没起来');
-  };
-  const tags = async () => (await (await fetch('http://127.0.0.1:11434/api/tags')).json()).models.map((m) => `${m.name}@${m.digest}`).sort();
-  const gen = async () => {
-    const resp = await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST', body: JSON.stringify({ model: 'smollm:135m', prompt: 'Say hello.', stream: false, options: { num_predict: 12 } }) });
-    const res = await resp.json();
-    return { ok: resp.ok && !res.error && !!res.response?.length, text: res.response ?? res.error ?? `HTTP ${resp.status}` };
-  };
-  await serve();
-  const pull = run(ollama, ['pull', 'smollm:135m'], { timeout: 900_000 });
-  log('ollama pull', pull.code, pull.err.slice(-300));
-  const t0 = await tags();
-  if (!c.add('ollama pull smollm:135m 成功', t0.length > 0, t0)) return;
-  const g0 = await gen();
-  c.add('迁移前 ollama 能推理', g0.ok, g0.text);
+  const dst = path.join(tgt, 'Ollama', 'models');
   const src = path.join(HOME, '.ollama', 'models');
-  const dst = path.join(tgt, 'ollama', 'models');
-  rm(dst); rm(journalOf(dst));
-  const orig = await manifest(src);
+  const readUserOllamaEnv = () => pwsh("(Get-ItemProperty -Path 'HKCU:\\Environment' -Name 'OLLAMA_MODELS' -ErrorAction SilentlyContinue).OLLAMA_MODELS");
+  const prevOllamaEnv = readUserOllamaEnv();
+  if (prevOllamaEnv) pwsh("Remove-ItemProperty -Path 'HKCU:\\Environment' -Name 'OLLAMA_MODELS' -ErrorAction SilentlyContinue", { check: false });
+  const ollamaEnv = () => {
+    const env = { ...process.env };
+    const regVal = readUserOllamaEnv();
+    if (regVal) env.OLLAMA_MODELS = regVal;
+    else delete env.OLLAMA_MODELS;
+    return env;
+  };
+  const normPath = (p) => String(p ?? '').replace(/^\\\\\?\\|^\\\?\?\\/, '').replace(/[\\/]+$/, '').toLowerCase();
+  const stopOllama = () => killImages(['ollama app.exe', 'ollama.exe', 'ollama_llama_server.exe']);
 
-  let app = await App.launch(exe, { label: NEW });
-  await setup(app, ['.ollama']);
-  const { mv } = await scanAndFind(app, 'C', (m) => m.id === 'm_ollama');
-  if (!c.add('扫描出「Ollama 模型」迁移计划', mv, mv?.frm)) return;
-  // started while Ollama runs: the app must pause, then go on once it is closed and 重试 is pressed
-  let pausedMsg = null;
-  const res = await migrate(app, mv.id, dst, {
-    onPaused: async (st) => {
-      if (pausedMsg) return false;
-      pausedMsg = st.message;
+  try {
+    const setupFile = await download(OLLAMA_URL, path.join(WORK, 'OllamaSetup-v0.40.21.exe'));
+    const gotSha = (sha(setupFile) ?? '').toLowerCase();
+    if (!c.add('Ollama v0.40.21 安装包 SHA-256 校验通过', gotSha === OLLAMA_SHA256, gotSha)) {
+      throw new Error(`OllamaSetup.exe SHA-256 不一致：期望 ${OLLAMA_SHA256}，实际 ${gotSha}`);
+    }
+    const ri = run(setupFile, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'], { timeout: 900_000 });
+    await sleep(3000);
+    const ollama = path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama', 'ollama.exe');
+    if (!c.add('Ollama 静默安装', fs.existsSync(ollama), { code: ri.code, ollama })) return;
+    const serve = async () => {
       await stopOllama();
-      await app.invoke('resume_migration', { moveId: mv.id });
-      return true;
-    },
-  });
-  c.add('Ollama 在运行时迁移会暂停并提示', pausedMsg && pausedMsg.includes('Ollama'), pausedMsg ?? '没有暂停');
-  c.add('退出 Ollama、点重试后迁移完成', res.state === 'done', res.message);
-  await checkMigrated(c, src, dst, orig);
-  await app.shot('item2-migrated.png');
-  await app.kill();
+      const { spawn } = await import('node:child_process');
+      fs.mkdirSync(OUT, { recursive: true });
+      const logf = fs.openSync(path.join(OUT, 'ollama-serve.log'), 'a');
+      spawn(ollama, ['serve'], { detached: true, stdio: ['ignore', logf, logf], env: ollamaEnv() }).unref();
+      for (let i = 0; i < 60; i++) { try { if ((await fetch('http://127.0.0.1:11434/api/version')).ok) return; } catch { /* starting */ } await sleep(500); }
+      throw new Error('ollama serve 没起来');
+    };
+    const tags = async () => (await (await fetch('http://127.0.0.1:11434/api/tags')).json()).models.map((m) => `${m.name}@${m.digest}`).sort();
+    const gen = async () => {
+      const resp = await fetch('http://127.0.0.1:11434/api/generate', { method: 'POST', body: JSON.stringify({ model: 'smollm:135m', prompt: 'Say hello.', stream: false, options: { num_predict: 12 } }) });
+      const res = await resp.json();
+      return { ok: resp.ok && !res.error && !!res.response?.length, text: res.response ?? res.error ?? `HTTP ${resp.status}` };
+    };
+    await serve();
+    const pull = run(ollama, ['pull', 'smollm:135m'], { timeout: 900_000, env: ollamaEnv() });
+    log('ollama pull', pull.code, pull.err.slice(-300));
+    const t0 = await tags();
+    if (!c.add('ollama pull smollm:135m 成功', t0.length > 0, t0)) return;
+    const g0 = await gen();
+    c.add('迁移前 ollama 能推理', g0.ok, g0.text);
+    rm(dst); rm(journalOf(dst));
+    const orig = await manifest(src);
 
-  await serve();
-  const t1 = await tags();
-  c.add('迁移后启动 Ollama：模型列表与迁移前一致（名称与摘要）', JSON.stringify(t1) === JSON.stringify(t0), t1);
-  const g1 = await gen();
-  c.add('迁移后 ollama 能推理', g1.ok, g1.text);
-  if (!g1.ok) {
-    const srvLog = fs.existsSync(path.join(OUT, 'ollama-serve.log')) ? fs.readFileSync(path.join(OUT, 'ollama-serve.log'), 'utf8') : '';
-    const warnLine = srvLog.split(/\r?\n/).reverse().find((l) => /bad manifest|corrupt manifests|untrusted/i.test(l));
-    if (warnLine) r.notes.push(`Ollama 服务日志告警：${warnLine}`);
+    let app = await App.launch(exe, { label: NEW });
+    await setup(app, ['.ollama']);
+    const { mv } = await scanAndFind(app, 'C', (m) => m.id === 'm_ollama');
+    if (!c.add('扫描出「Ollama 模型」迁移计划', mv, mv?.frm)) return;
+    c.add('「Ollama 模型」计划不创建目录联接（link=false）', mv.link === false, { link: mv.link, tgt: mv.tgt });
+    // started while Ollama runs: the app must pause, then go on once it is closed and 重试 is pressed
+    let pausedMsg = null;
+    const res = await migrate(app, mv, dst, {
+      link: mv.link,
+      onPaused: async (st) => {
+        if (pausedMsg) return false;
+        pausedMsg = st.message;
+        await stopOllama();
+        await app.invoke('resume_migration', { moveId: mv.id });
+        return true;
+      },
+    });
+    c.add('Ollama 在运行时迁移会暂停并提示', pausedMsg && pausedMsg.includes('Ollama'), pausedMsg ?? '没有暂停');
+    c.add('退出 Ollama、点重试后迁移完成', res.state === 'done', res.message);
+    const s = fsState(src, dst);
+    c.add('迁移后原路径已移走（不再保留目录联接）', s.srcType === 'missing' && !isJunction(src), s);
+    await c.same('迁移后新位置内容与迁移前哈希一致', dst, orig);
+    c.add('没有遗留 .strandline-old 备份目录', s.backups.length === 0, s.backups.join('、'));
+    c.add('迁移日志已清除', !s.journal, s.journal);
+    c.add('没有遗留临时文件（*.part / .strandline-parts）', !s.partFiles.length && !s.partsDirs.length, [...s.partFiles, ...s.partsDirs].slice(0, 5).join('、'));
+    const envAfterMove = readUserOllamaEnv();
+    c.add('已写入 HKCU\\Environment\\OLLAMA_MODELS 指向新目录', normPath(envAfterMove) === normPath(dst), envAfterMove || '（未设置）');
+    await app.shot('item2-migrated.png');
+    await app.kill();
+
+    await serve();
+    const t1 = await tags();
+    c.add('迁移后重启 Ollama：模型列表与迁移前一致（名称与摘要）', JSON.stringify(t1) === JSON.stringify(t0), t1);
+    const g1 = await gen();
+    c.add('迁移后 ollama 能推理', g1.ok, g1.text);
+    if (!g1.ok) {
+      const srvLog = fs.existsSync(path.join(OUT, 'ollama-serve.log')) ? fs.readFileSync(path.join(OUT, 'ollama-serve.log'), 'utf8') : '';
+      const warnLine = srvLog.split(/\r?\n/).reverse().find((l) => /bad manifest|corrupt manifests|untrusted/i.test(l));
+      if (warnLine) r.notes.push(`Ollama 服务日志告警：${warnLine}`);
+    }
+    const cli = run(ollama, ['list'], { env: ollamaEnv() });
+    log('ollama list（迁移后）\n' + cli.out);
+    await stopOllama();
+
+    app = await App.launch(exe, { label: NEW });
+    await undoAndCheck(c, app, 'models', src, orig);
+    const envAfterUndo = readUserOllamaEnv();
+    c.add('撤销后 HKCU\\Environment\\OLLAMA_MODELS 已清除还原', !envAfterUndo, envAfterUndo || '（已清除）');
+    await app.kill();
+    await serve();
+    c.add('撤销后重启 Ollama：模型列表一致', JSON.stringify(await tags()) === JSON.stringify(t0));
+    const g2 = await gen();
+    c.add('撤销后 ollama 能推理', g2.ok, g2.text);
+  } finally {
+    await stopOllama().catch(() => {});
+    if (prevOllamaEnv) pwsh(`Set-ItemProperty -Path 'HKCU:\\Environment' -Name 'OLLAMA_MODELS' -Value ${q(prevOllamaEnv)}`, { check: false });
+    else pwsh("Remove-ItemProperty -Path 'HKCU:\\Environment' -Name 'OLLAMA_MODELS' -ErrorAction SilentlyContinue", { check: false });
+    rm(dst);
   }
-  const cli = run(ollama, ['list']);
-  log('ollama list（迁移后）\n' + cli.out);
-  await stopOllama();
-
-  app = await App.launch(exe, { label: NEW });
-  await undoAndCheck(c, app, 'models', src, orig);
-  await app.kill();
-  await serve();
-  c.add('撤销后启动 Ollama：模型列表一致', JSON.stringify(await tags()) === JSON.stringify(t0));
-  const g2 = await gen();
-  c.add('撤销后 ollama 能推理', g2.ok, g2.text);
-  await stopOllama();
-  rm(dst);
 });
 
 // 3. hard kill at every stage of a migration, restart, check recovery / resume and hashes

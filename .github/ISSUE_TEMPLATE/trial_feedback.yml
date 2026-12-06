@@ -14,7 +14,7 @@ body:
     attributes:
       label: Strandline 版本与 Windows 版本
       description: Strandline 版本在应用「设置」页点「版本信息」查看；Windows 版本在系统「设置 › 系统 › 系统信息」。
-      placeholder: Strandline 0.1.3，Windows 10 22H2（19045）
+      placeholder: Strandline 0.1.4，Windows 10 22H2（19045）
     validations:
       required: true
   - type: dropdown
@@ -31,7 +31,7 @@ body:
     attributes:
       label: 试了哪些重点项
       options:
-        - label: 真实大目录迁移（微信文件、Ollama 模型、WSL、Docker、自己的大文件夹等，迁移后打开原来的程序用一用）
+        - label: 真实大目录迁移（微信文件、Ollama 模型［迁移或搬回后需重启 Ollama 生效］、WSL、Docker、自己的大文件夹等，迁移后打开原来的程序用一用）
         - label: 撤销（清理后撤销、迁移后「搬回」）
         - label: SmartScreen 或杀毒软件拦截（下载、安装、运行、迁移时）
         - label: Windows 10 上安装和使用
@@ -40,7 +40,7 @@ body:
     id: migrate
     attributes:
       label: 大目录迁移
-      description: 迁移了什么（大概多大、多少文件）、迁到哪块盘（内置盘还是移动盘）、用了多久；迁移后原程序能不能正常打开、数据在不在。迁移中途有没有暂停、报错或卡住。
+      description: 迁移了什么（大概多大、多少文件）、迁到哪块盘（内置盘还是移动盘）、用了多久；迁移后原程序能不能正常打开、数据在不在（若迁移的是 Ollama 模型，请先完全退出并重启 Ollama 再试列模型与推理）。迁移中途有没有暂停、报错或卡住。
       placeholder: |
         迁移「微信文件」约 85 GB → D:，用时约 25 分钟。迁移中提示「微信 正在运行」，退出后点重试继续。
         之后打开微信，三个月前的图片、视频都能看，新收的文件写进了 D:。

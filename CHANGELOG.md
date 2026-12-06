@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4 — 2026-12-06
+
+### Fixed
+- Ollama models (`m_ollama`): Ollama 0.40+ (Go 1.23+) rejects NTFS directory junctions in `filepath.EvalSymlinks`, which hid every migrated model. Migrating Ollama models now moves the folder directly (default `{drive}:\Ollama\models`, without a junction) and writes the user environment variable `HKCU\Environment\OLLAMA_MODELS`, broadcasting `WM_SETTINGCHANGE` with a non-blocking timeout (`SendMessageTimeoutW`). Existing custom `OLLAMA_MODELS` paths are refused rather than overwritten, an interrupted switch rolls the variable back, and undoing restores the folder (clearing recreated empty directory skeletons) and restores or removes `OLLAMA_MODELS` (#9).
+- Cross-version migration resume (`0.1.2` → `0.1.4`): resuming a migration whose journal was written by 0.1.2 (`parts: null`) now sends inline `<file>.part` leftovers in the target folder to the Recycle Bin before switching to `.strandline-parts`, while still leaving any `.part` file that belongs to the user untouched (#9).
+- Unlinked migrations (`link: false`): a hard kill or power cut after the journal was removed (just before the undo record was saved) now recovers its 搬回 entry at the next start-up, and undoing a move gives way when an app recreated empty folders at the original path (#9).
+
+### Added
+- Real-installer Windows cloud checks (`.github/workflows/realdevice.yml`, `workflow_dispatch`), a trial feedback issue template, and trial instructions in the READMEs (#9).
+
 ## 0.1.3 — 2026-12-04
 
 ### Fixed
