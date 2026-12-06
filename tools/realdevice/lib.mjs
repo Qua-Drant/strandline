@@ -29,6 +29,29 @@ export function saveJson(name, v) { ensureOut(); fs.writeFileSync(path.join(OUT,
 /** A step that cannot be done on a GitHub-hosted runner (permissions, drivers, GUI…). */
 export class CloudLimit extends Error {}
 
+/** The only status that counts as accepted for a release. */
+export const PASS = '过';
+
+/**
+ * One item's status for the release gate. Only an item whose every check ran and passed is accepted:
+ * a check that was not hit this time (`ok: null`, e.g. a kill phase that finished too fast), an item
+ * the cloud runner cannot test, or one that stopped part way is reported as such and never as passed.
+ */
+export function itemStatus(checks, error = null) {
+  if (checks.some((x) => x.ok === false)) return '不过';
+  if (error) return error instanceof CloudLimit ? '无法在云端测' : '未完成';
+  if (!checks.length) return '未完成';
+  if (checks.some((x) => x.ok === null)) return '未命中';
+  return PASS;
+}
+
+/** The release gate over all requested items: every one must be present and accepted. */
+export function gate(results, wanted) {
+  const missing = wanted.filter((id) => !results.some((r) => r.id === id));
+  const open = results.filter((r) => r.status !== PASS).map((r) => `${r.id}=${r.status}`);
+  return { ok: !missing.length && !open.length, missing, open };
+}
+
 // ---------------- processes
 
 /** Run PowerShell 7; returns trimmed stdout, throws on a non-zero exit. */
@@ -420,7 +443,6 @@ export class Checks {
       return this.add(name, d.length === 0, d.length ? `${d.length} 处不同：${d.slice(0, 5).join('；')}` : `${Object.keys(orig).length} 项哈希一致`);
     } catch (e) { return this.add(name, false, `读不了：${e.message}`); }
   }
-  get ok() { return this.list.every((c) => c.ok !== false); }
 }
 
 export function rm(p) { try { fs.rmSync(p, { recursive: true, force: true }); } catch (e) { log(`删不掉 ${p}：${e.message}`); } }

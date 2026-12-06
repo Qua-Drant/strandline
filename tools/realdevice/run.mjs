@@ -6,7 +6,9 @@
 //   node tools/realdevice/run.mjs <old-setup.exe> <new-setup.exe>
 //   env: RD_OUT (results folder), RD_ITEMS (e.g. "1,3"), RD_OLD / RD_NEW (version labels)
 //
-// Writes results.json and summary.md (pass / fail / cannot be tested in the cloud, per item) to RD_OUT.
+// Writes results.json and summary.md (pass / fail / not hit / cannot be tested in the cloud, per item)
+// to RD_OUT. Exits 1 unless every requested item passed every check: an item or kill phase that was
+// not tested this time never counts as accepted.
 // Only for a disposable machine: it installs and uninstalls Strandline, creates a local user, VHDs
 // and test folders, and hard-kills processes.
 import fs from 'node:fs';
@@ -14,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
-  App, Checks, CloudLimit, OUT, WIN32_CS, clearWebView2DebugPort, exclusions, freeLetter, fsState, isJunction, journalOf,
+  App, Checks, CloudLimit, OUT, WIN32_CS, clearWebView2DebugPort, exclusions, freeLetter, fsState, gate, isJunction, itemStatus, journalOf,
   killImages, linksTo, log, makeTree, manifest, migrate, pids, pwsh, q, rm, run, saveJson, scanAndFind, setItemLog, sleep, unlink, download,
 } from './lib.mjs';
 
@@ -150,10 +152,10 @@ async function item(id, title, fn) {
   const r = { id, title, status: '', checks: c.list, notes: [], method: '' };
   try {
     await fn(c, r);
-    r.status = c.ok ? '过' : '不过';
+    r.status = itemStatus(c.list);
   } catch (e) {
-    if (e instanceof CloudLimit) { r.status = '无法在云端测'; r.notes.push(e.message); }
-    else { r.status = c.list.some((x) => !x.ok) ? '不过' : '未完成'; r.notes.push(`测试中断：${e.stack ?? e.message}`); }
+    r.status = itemStatus(c.list, e);
+    r.notes.push(e instanceof CloudLimit ? e.message : `测试中断：${e.stack ?? e.message}`);
     log(`中断：${e.stack ?? e.message}`);
   } finally {
     await killApp2().catch(() => {});
@@ -199,6 +201,11 @@ await item('1', `静默安装 ${OLD} → 覆盖升级到 ${NEW} → 卸载（设
   log('强杀后 SLUpB', sB);
   c.add('强杀后 SLUpB 原文件夹没动、迁移日志在', sB.srcType === 'dir' && sB.journal && !sB.journal.damaged, sB);
   r.notes.push(`${OLD} 强杀后新位置的 .part 残片：${sB.partFiles.length} 个`);
+  // a journal without its own temporary folder is the 0.1.2 kind: its run wrote `.part` files inside
+  // the target, and handling them on resume is what this item has to prove — so they must be there
+  const legacy = !!sB.journal && !sB.journal.damaged && sB.journal.parts == null;
+  const oldParts = Object.fromEntries(sB.partFiles.map((f) => [f, sha(path.join(dB, f))]));
+  if (legacy) c.add(`前提：${OLD} 强杀后新位置确实留下内联 .part 残片`, sB.partFiles.length > 0, sB.partFiles.slice(0, 5).join('、'));
   app = await App.launch(i1.exe, { label: OLD });
   const before = { settings: await app.invoke('get_settings'), rules: await app.invoke('list_rules'), moves: await moves(app) };
   saveJson('item1-before-upgrade.json', before);
@@ -248,6 +255,15 @@ await item('1', `静默安装 ${OLD} → 覆盖升级到 ${NEW} → 卸载（设
   c.add(`${NEW} 续传 ${OLD} 被打断的迁移并完成`, rB2.state === 'done', rB2.message);
   r.notes.push(`续传后第一个进度 ${first?.pct?.toFixed(1)}%（${OLD} 强杀时 ${rB.pct?.toFixed(1)}%）`);
   await checkMigrated(c, B, dB, oB, '续传后：');
+  if (legacy) {
+    // 归属不明的旧残片原样移到目标旁的文件夹（不删除、不进回收站），迁移记录写明位置
+    const aside = path.join(path.dirname(dB), `.${path.basename(dB)}.strandline-legacy-parts`);
+    const moved = Object.entries(oldParts).filter(([f, h]) => !fs.existsSync(path.join(dB, f)) && sha(path.join(aside, f)) === h);
+    c.add(`续传后 ${OLD} 留下的 .part 残片已原样移到 ${aside}（哈希一致）`, moved.length === sB.partFiles.length && moved.length > 0, `${moved.length}/${sB.partFiles.length}`);
+    const recB = await moveRecord(app, 'SLUpB');
+    c.add('迁移记录写明了残片的存放位置', recB?.detail?.includes('strandline-legacy-parts'), recB?.detail);
+    rm(aside);
+  }
   await undoAndCheck(c, app, 'SLUpB', B, oB);
   await app.kill();
   cleanup(A, dA); cleanup(B, dB);
@@ -765,9 +781,11 @@ await item('5', '建非管理员账户再跑一遍关键项（安装不提权、
 // ---------------- report
 
 function write() {
-  saveJson('results.json', { old: OLD, new: NEW, runner: os.release(), results });
+  const g = gate(results, ITEMS);
+  saveJson('results.json', { old: OLD, new: NEW, runner: os.release(), gate: g, results });
   const esc = (s) => String(s ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ');
   const L = [`# Strandline 正式安装包实测（${OLD} → ${NEW}）`, '', `runner：Windows ${os.release()}（GitHub 托管 windows-latest）。驱动方式：静默安装发布页的 setup.exe，经 HKLM WebView2 附加启动参数策略（必要时降权至中完整性）开放本地 DevTools 调试端口，调用已安装应用自己的后端命令（与界面点按钮同一路径），不用自编译的二进制。`, '',
+    `发版门禁：**${g.ok ? '通过' : '未通过'}**（只有每项每个检查都实际运行并通过才算验收；未命中、无法在云端测、未完成都不算）${g.ok ? '' : `。未验收：${[...g.open, ...g.missing.map((id) => `${id}=没有结果`)].join('、')}`}`, '',
     '| # | 项目 | 结论 | 检查 | 说明 |', '|---|---|---|---|---|'];
   for (const r of results) {
     const failed = r.checks.filter((x) => x.ok === false);
@@ -785,6 +803,6 @@ function write() {
 clearWebView2DebugPort();
 write();
 try { fs.copyFileSync(path.join(APPDATA_DIR, 'strandline.json'), path.join(OUT, 'strandline.json')); } catch { /* none */ }
-const bad = results.filter((r) => r.status === '不过' || r.status === '未完成');
-log(`完成：${results.map((r) => `${r.id}=${r.status}`).join(' ')}`);
-process.exitCode = bad.length ? 1 : 0;
+const g = gate(results, ITEMS);
+log(`完成：${results.map((r) => `${r.id}=${r.status}`).join(' ')}；发版门禁${g.ok ? '通过' : `未通过（未验收：${[...g.open, ...g.missing.map((id) => `${id}=没有结果`)].join('、')}）`}`);
+process.exitCode = g.ok ? 0 : 1;

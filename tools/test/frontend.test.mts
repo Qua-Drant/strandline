@@ -110,3 +110,24 @@ test('migrationOpts clamps link=false for unlinked plans (m_ollama) and Map.tsx 
   const mapSrc = readFileSync(new URL('../../src/pages/Map.tsx', import.meta.url), 'utf8');
   assert.ok(mapSrc.includes('migrationOpts(m, st.linkOff, st.verify)'), 'Map.tsx startMove must clamp options via migrationOpts');
 });
+
+test('real-installer gate: only items whose every check ran and passed count as accepted', async () => {
+  const { itemStatus, gate, CloudLimit } = await import('../realdevice/lib.mjs');
+  const ok = { name: 'a', ok: true, detail: '' };
+  const missed = { name: '强杀阶段', ok: null, detail: '' };
+  const bad = { name: 'b', ok: false, detail: '' };
+  assert.equal(itemStatus([ok]), '过');
+  assert.equal(itemStatus([ok, missed]), '未命中', 'a kill phase not hit is not a pass');
+  assert.equal(itemStatus([ok, bad, missed]), '不过');
+  assert.equal(itemStatus([ok], new CloudLimit('runner')), '无法在云端测');
+  assert.equal(itemStatus([bad], new CloudLimit('runner')), '不过', 'a failure is never hidden behind a cloud limit');
+  assert.equal(itemStatus([ok], new Error('boom')), '未完成');
+  assert.equal(itemStatus([]), '未完成');
+
+  const r = (id: string, status: string) => ({ id, status });
+  assert.deepEqual(gate([r('1', '过'), r('2', '过')], ['1', '2']), { ok: true, missing: [], open: [] });
+  const g = gate([r('1', '过'), r('3', '未命中'), r('5', '无法在云端测')], ['1', '2', '3', '5']);
+  assert.equal(g.ok, false);
+  assert.deepEqual(g.open, ['3=未命中', '5=无法在云端测']);
+  assert.deepEqual(g.missing, ['2']);
+});
