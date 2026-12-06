@@ -237,6 +237,68 @@ impl Drop for RemoveIfEmpty<'_> {
     }
 }
 
+/// Candidate `<base>` relative keys for a `0.1.2` inline temporary file (`<base>.part` or
+/// `<base>.<2..=1000>.part`, the names `OwnTemp::create` produces).
+fn legacy_part_bases(part_rel: &RelKey) -> Vec<RelKey> {
+    let s = part_rel.to_string();
+    let p = Path::new(&s);
+    let Some(file_name) = p.file_name().and_then(|n| n.to_str()) else { return Vec::new() };
+    let Some(stem) = file_name.strip_suffix(".part") else { return Vec::new() };
+    if stem.is_empty() { return Vec::new(); }
+    let parent = p.parent();
+    let make = |name: &str| -> Option<RelKey> {
+        let cand = match parent {
+            Some(par) if !par.as_os_str().is_empty() => par.join(name),
+            _ => PathBuf::from(name),
+        };
+        RelKey::parse(&cand.to_string_lossy()).ok()
+    };
+    let mut out = Vec::new();
+    if let Some(k) = make(stem) { out.push(k); }
+    if let Some((base, num)) = stem.rsplit_once('.')
+        && !base.is_empty()
+        && !num.is_empty()
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<u32>().is_ok_and(|n| (2..=1000).contains(&n))
+        && let Some(k) = make(base)
+        && !out.contains(&k) {
+            out.push(k);
+        }
+    out
+}
+
+fn has_reparse_within(p: &Path, root: &Path) -> bool {
+    let mut cur = p;
+    while cur != root {
+        if is_reparse(cur) { return true; }
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    false
+}
+
+/// Inline `.part` files left inside `dst` by an interrupted `0.1.2` run (`journal.parts.is_none()`):
+/// regular non-reparse files matching `OwnTemp::create` whose `<base>` is an unfinished file in `src`,
+/// and whose own relative path exists neither in `src` nor in `journal.done`.
+fn legacy_inline_parts(src: &Path, dst: &Path, current: &std::collections::BTreeSet<&RelKey>, journal: &Journal) -> Vec<PathBuf> {
+    if !dst.is_dir() || is_reparse(dst) { return Vec::new(); }
+    let mut stale = Vec::new();
+    for e in jwalk::WalkDir::new(dst).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten() {
+        if !e.file_type.is_file() || e.file_type.is_symlink() { continue; }
+        let p = e.path();
+        if has_reparse_within(&p, dst) { continue; }
+        let Ok(part_rel) = RelKey::of(&p, dst) else { continue };
+        if current.contains(&part_rel) || journal.done.contains_key(&part_rel) { continue; }
+        let matches_pending = legacy_part_bases(&part_rel).into_iter().any(|base| {
+            current.contains(&base)
+                && !journal.done.get(&base).is_some_and(|(_, h)| still_copied(&base.under(src), &base.under(dst), h).is_some())
+        });
+        if matches_pending { stale.push(p); }
+    }
+    stale
+}
+
 /// Remove what an interrupted run left in its own folder for temporary files: files named
 /// `<number>.part`, the only names `OwnTemp::create_in` gives. Nothing else in it is touched.
 fn clear_parts(dir: &Path) {
@@ -619,16 +681,35 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     guard::check_write(&job.src, target, app_data).map_err(|b| format!("源文件夹不能迁移：{b}"))?;
     // an earlier run of this job cut short during the switch (hard kill, power cut): put the
     // original back first. A finished one is left alone (preflight then says it is a link already)
-    recover(&job.src, &job.dst)?;
+    recover_for(&job.src, &job.dst, job.link)?;
     let total = preflight(job, target, app_data, probes)?.max(1);
     let (src, dst) = (&job.src, &job.dst);
     let jpath = journal_path(dst);
     // preflight refuses a damaged journal unless the target is empty: then this run starts over
-    let mut journal = load_journal(&jpath).ok().flatten().unwrap_or_default();
+    let loaded_journal = load_journal(&jpath).ok().flatten();
+    let legacy_resumed = loaded_journal.as_ref().is_some_and(|j| j.parts.is_none() && Path::new(&j.src) == src.as_path());
+    let mut journal = loaded_journal.unwrap_or_default();
     journal.src = src.to_string_lossy().to_string();
     journal.dst = dst.to_string_lossy().to_string();
     journal.switch = None;
     fs::create_dir_all(dst).map_err(|e| format!("建不了目标文件夹：{e}"))?;
+
+    let mut files: Vec<PathBuf> = jwalk::WalkDir::new(src).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten()
+        .filter(|e| e.file_type.is_file()).map(|e| e.path()).collect();
+    files.sort();
+    let rels: Vec<RelKey> = files.iter()
+        .map(|f| RelKey::of(f, src).map_err(|e| format!("{} 的名字没法记进迁移日志（{e}），原文件夹没动", f.display())))
+        .collect::<Result<_, _>>()?;
+    let current: std::collections::BTreeSet<&RelKey> = rels.iter().collect();
+
+    if legacy_resumed {
+        let stale = legacy_inline_parts(src, dst, &current, &journal);
+        if !stale.is_empty()
+            && let Some(s) = recycle::recycle(&stale, target, app_data).skipped.first() {
+                return Err(format!("没能把上次旧版迁移留下的临时文件 {} 移进回收站（{}），原文件夹没动", s.name, s.reason));
+            }
+    }
+
     let parts = own_parts_dir(dst, &mut journal)?;
     // however this run ends (short of a hard kill), its folder for temporary files goes if empty
     let _parts_gone = RemoveIfEmpty(&parts);
@@ -655,20 +736,13 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     };
     wait_if_running(0.0, &mut emit)?;
 
-    let mut files: Vec<PathBuf> = jwalk::WalkDir::new(src).follow_links(false).skip_hidden(false).sort(true).into_iter().flatten()
-        .filter(|e| e.file_type.is_file()).map(|e| e.path()).collect();
-    files.sort();
     let mut done_bytes: u64 = 0;
     let mut last_emit = Instant::now();
     let mut last_check = Instant::now();
     let save = |j: &Journal| write_journal(&jpath, j);
 
-    let rels: Vec<RelKey> = files.iter()
-        .map(|f| RelKey::of(f, src).map_err(|e| format!("{} 的名字没法记进迁移日志（{e}），原文件夹没动", f.display())))
-        .collect::<Result<_, _>>()?;
     // a file an earlier run copied but that is no longer in the source (removed, or renamed) must
     // not reach the new folder: the junction would bring it back. Its copy goes to the Recycle Bin
-    let current: std::collections::BTreeSet<&RelKey> = rels.iter().collect();
     let gone: Vec<RelKey> = journal.done.keys().filter(|rel| !current.contains(rel)).cloned().collect();
     if !gone.is_empty() {
         let copies: Vec<PathBuf> = gone.iter().map(|rel| rel.under(dst)).collect();
@@ -919,13 +993,24 @@ fn put_back_original(src: &Path, dst: &Path, backup: &Path) -> Result<(), String
 ///
 /// Nothing is deleted or recycled: at most a junction or empty folders are removed and folders renamed.
 pub fn recover(src: &Path, dst: &Path) -> Result<Recovery, String> {
+    recover_for(src, dst, true)
+}
+
+/// [`recover`], with `expect_link` distinguishing linked migrations (`src` becomes a junction to
+/// `dst`) from unlinked folder moves (`src` is gone and `dst` holds the moved folder).
+pub fn recover_for(src: &Path, dst: &Path, expect_link: bool) -> Result<Recovery, String> {
     let jpath = journal_path(dst);
     let mut journal = load_journal(&jpath).ok().flatten().filter(|j| Path::new(&j.src) == src);
     let Some(parent) = src.parent() else { return Ok(Recovery::Nothing) };
     let linked = is_reparse(src);
     if linked && !links_to(src, dst) { return Ok(Recovery::Nothing); }
     let Some(j) = journal.as_mut() else {
-        if !linked { return Ok(Recovery::Nothing); }
+        let finished = if expect_link {
+            linked
+        } else {
+            !linked && !src.exists() && dst.is_dir() && !is_reparse(dst)
+        };
+        if !finished { return Ok(Recovery::Nothing); }
         let b = recycle::newest_recycled_from(parent, |name| backup_index(src, name).is_some())?;
         if b.is_some() { let _ = fs::remove_dir(parts_dir(dst, 1)); }
         return Ok(b.map_or(Recovery::Nothing, Recovery::Finished));
@@ -1655,10 +1740,14 @@ mod tests {
     /// `on_part`, as soon as any temporary `.part` file of its own appears next to or inside the
     /// target. Returns what the child printed.
     fn crash_at(root: &Path, app: &Path, from: f64, to: f64, on_part: bool) -> String {
+        crash_at_with_link(root, app, from, to, on_part, true)
+    }
+
+    fn crash_at_with_link(root: &Path, app: &Path, from: f64, to: f64, on_part: bool, link: bool) -> String {
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
             .args(["--ignored", "--exact", "migrate::tests::crash_child", "--nocapture", "--test-threads=1"])
-            .env(CRASH_ENV, format!("{}|{}|{from}|{to}|{on_part}", root.display(), app.display()))
+            .env(CRASH_ENV, format!("{}|{}|{from}|{to}|{on_part}|{link}", root.display(), app.display()))
             .output().unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(!out.status.success() && text.contains("ABORT"), "the child should have aborted:\n{text}");
@@ -1672,8 +1761,9 @@ mod tests {
         let v: Vec<&str> = spec.split('|').collect();
         let (root, app) = (PathBuf::from(v[0]), PathBuf::from(v[1]));
         let (from, to): (f64, f64) = (v[2].parse().unwrap(), v[3].parse().unwrap());
+        let link = v.get(5).map(|s| *s != "false").unwrap_or(true);
         let r = Roots::for_sandbox(&root);
-        let j = job(&r);
+        let j = Job { link, ..job(&r) };
         let abort = |why: String| {
             println!("ABORT {why}");
             std::io::stdout().flush().unwrap();
@@ -1824,7 +1914,7 @@ mod tests {
         for (name, from, to) in [("C check", 96.0001, 98.0), ("C2 app recreated", 96.0001, 98.0), ("D junction made", 98.0, 98.5), ("E backup in the bin", 98.5, 99.99), ("F journal removed", 100.0, f64::MAX)] {
             let (d, r, app, before) = crash_setup();
             let j = job(&r);
-            let pending = PendingMigration { move_id: "m_ollama".into(), src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string() };
+            let pending = PendingMigration { move_id: "m_ollama".into(), src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string(), link: Some(true) };
             let store_dir = d.path().join("store");
             let mut st = Store::open(store_dir.clone());
             st.data.migrating.push(pending);
@@ -1920,6 +2010,118 @@ mod tests {
         assert!(preflight(&bad, &r, &app, &tight).unwrap_err().contains("不能迁移"));
         let inside = Job { src: r.user.join("Datasets"), dst: r.user.join("Datasets").join("x"), ..job(&r) };
         assert!(preflight(&inside, &r, &app, &Probes { free_bytes: &|_| u64::MAX, running: &|_| false }).is_err());
+    }
+
+    /// Cross-version upgrade from 0.1.2 (`parts: None` in an existing journal on disk): inline
+    /// `<rel>.part` and `<rel>.<2..=1000>.part` files left by 0.1.2 for pending source files go to
+    /// the Recycle Bin (never hard-deleted), while `.part` files that also exist in `src`, belong
+    /// to an already-verified file, or match no source file are kept untouched. A fresh run (no
+    /// journal on disk) never touches `.part` files in an empty/existing target either.
+    #[test]
+    fn legacy_012_journal_recycles_inline_part_leftovers_and_keeps_user_part_files() {
+        let (_d, r, app) = setup();
+        let j = job(&r);
+        // User's own `.part` file inside `src`: must be migrated and preserved, never recycled
+        let src_own_part = j.src.join("blobs").join("keep-me.part");
+        fs::write(&src_own_part, b"legitimate source .part file").unwrap();
+        let before = tree_hashes(&j.src);
+
+        // Simulate an interrupted 0.1.2 run: journal on disk has `parts: None`, `blobs\real0` is
+        // already copied and recorded in `done`, while `blobs\real1` and `blobs\real2` are pending
+        fs::create_dir_all(j.dst.join("blobs")).unwrap();
+        fs::create_dir_all(j.dst.join("manifests")).unwrap();
+        let real0_src = j.src.join("blobs").join("real0");
+        let real0_dst = j.dst.join("blobs").join("real0");
+        let (h0, st0) = copy_verified(&real0_src, &real0_dst, &AtomicBool::new(false), |_| {}).unwrap();
+        let mut legacy_done = BTreeMap::new();
+        legacy_done.insert(RelKey::parse(r"blobs\real0").unwrap(), (st0.len, h0));
+        let jp = journal_path(&j.dst);
+        let legacy_json = serde_json::json!({
+            "src": j.src.to_string_lossy(),
+            "dst": j.dst.to_string_lossy(),
+            "done": { r"blobs\real0": [st0.len, legacy_done.values().next().unwrap().1] }
+        });
+        fs::write(&jp, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        // 0.1.2 inline leftovers for pending files (<base>.part and <base>.2.part)
+        let stale1 = j.dst.join("blobs").join("real1.part");
+        let stale2 = j.dst.join("blobs").join("real2.2.part");
+        fs::write(&stale1, b"0.1.2 interrupted chunk 1").unwrap();
+        fs::write(&stale2, b"0.1.2 interrupted chunk 2").unwrap();
+
+        // Unrelated user `.part` in dst (no matching <base> in src) + `.part` next to already-done real0
+        let unrelated = j.dst.join("manifests").join("browser-download.part");
+        let beside_done = j.dst.join("blobs").join("real0.part");
+        fs::write(&unrelated, USERS).unwrap();
+        fs::write(&beside_done, USERS).unwrap();
+
+        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+
+        // Both 0.1.2 leftovers went to the Recycle Bin (can be restored, proving not fs::remove_file)
+        assert!(!stale1.exists() && !stale2.exists(), "0.1.2 inline .part leftovers cleared from dst");
+        let restored = recycle::restore(&[stale1.clone(), stale2.clone()]).unwrap();
+        assert!(restored.is_empty(), "stale .part files must be in the Recycle Bin, not permanently deleted: missing {restored:?}");
+        assert_eq!(fs::read(&stale1).unwrap(), b"0.1.2 interrupted chunk 1");
+        assert_eq!(fs::read(&stale2).unwrap(), b"0.1.2 interrupted chunk 2");
+        let _ = fs::remove_file(&stale1);
+        let _ = fs::remove_file(&stale2);
+
+        // Unrelated `.part`, `.part` beside already-completed real0, and `src`'s own `keep-me.part` stay
+        assert_eq!(fs::read(&unrelated).ok().as_deref(), Some(USERS));
+        assert_eq!(fs::read(&beside_done).ok().as_deref(), Some(USERS));
+        assert_eq!(fs::read(j.dst.join("blobs").join("keep-me.part")).unwrap(), b"legitimate source .part file");
+
+        let copied: BTreeMap<String, String> = tree_hashes(&j.dst).into_iter()
+            .filter(|(k, _)| k != r"manifests\browser-download.part" && k != r"blobs\real0.part")
+            .collect();
+        assert_eq!(copied, before);
+    }
+
+    /// Unlinked migration (`link: false`) killed at every point of the switch — including scenario F
+    /// (after the journal is removed, before `strandline.json` records the undo entry) — puts things
+    /// right at start-up and still creates a working `UndoRecord`.
+    #[test]
+    fn unlinked_migration_startup_recovers_all_switch_crashes_including_scenario_f() {
+        use crate::store::{PendingMigration, Store};
+        for (name, from, to) in [("C check", 96.0001, 98.0), ("E backup in the bin", 98.5, 99.99), ("F journal removed", 100.0, f64::MAX)] {
+            let (d, r, app, before) = crash_setup();
+            let j = Job { link: false, ..job(&r) };
+            let pending = PendingMigration {
+                move_id: "m_ollama".into(),
+                src: j.src.to_string_lossy().to_string(),
+                dst: j.dst.to_string_lossy().to_string(),
+                link: Some(false),
+            };
+            let store_dir = d.path().join("store");
+            let mut st = Store::open(store_dir.clone());
+            st.data.migrating.push(pending);
+            st.save();
+
+            crash_at_with_link(&d.path().join("sb"), &app, from, to, false, false);
+
+            let mut st = Store::open(store_dir.clone());
+            crate::actions::recover_migrations(&mut st);
+            assert!(st.data.migrating.is_empty(), "{name}: pending entry consumed");
+            let said: Vec<String> = st.data.activity.iter().map(|e| format!("[{}] {} {}", e.kind, e.title, e.detail)).collect();
+
+            if name.starts_with('F') {
+                assert!(!j.src.exists() && !is_reparse(&j.src), "{name}: unlinked source moved away");
+                assert_eq!(tree_hashes(&j.dst), before, "{name}: destination has full verified copy");
+                let (id, rec) = st.data.undo.iter().find(|(_, u)| u.migration.is_some())
+                    .unwrap_or_else(|| panic!("{name}: scenario F for link:false lost its UndoRecord! activity={said:?}"));
+                let act = st.data.activity.iter().find(|e| e.receipt.as_deref() == Some(id.as_str())).expect("activity entry");
+                assert!(act.detail.contains("没有保留联接"), "{name}: detail should reflect link=false: {}", act.detail);
+                let (src, backup, in_bin) = rec.migration.clone().unwrap();
+                assert!(in_bin);
+                undo(Path::new(&src), Path::new(&backup), in_bin).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(j.src.is_dir() && !is_reparse(&j.src) && tree_hashes(&j.src) == before, "{name}: undo restored original");
+            } else {
+                assert!(said.iter().any(|t| t.contains("已放回原处")), "{name}: {said:?}");
+                assert!(j.src.is_dir() && !is_reparse(&j.src) && tree_hashes(&j.src) == before, "{name}: original put back");
+                let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(!fin.linked && !j.src.exists() && tree_hashes(&j.dst) == before, "{name}: retry finished unlinked");
+            }
+        }
     }
 }
 

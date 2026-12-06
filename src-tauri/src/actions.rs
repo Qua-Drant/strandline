@@ -357,7 +357,8 @@ fn note_recovery(st: &mut Store, p: &PendingMigration, res: Result<Recovery, Str
             st.log(e);
         }
         Ok(Recovery::Finished(b)) => {
-            record_migration(st, &p.move_id, src, dst, &b, true, recycle::size_on_disk(dst), true, Some("上次迁移在收尾时被打断，已补上记录"));
+            let linked = p.link.unwrap_or(true);
+            record_migration(st, &p.move_id, src, dst, &b, true, recycle::size_on_disk(dst), linked, Some("上次迁移在收尾时被打断，已补上记录"));
         }
         Err(e) => { st.log(note(format!("迁移被打断：{name} 没能自动恢复"), e)); }
     }
@@ -369,7 +370,7 @@ pub fn recover_migrations(st: &mut Store) {
     let pending = std::mem::take(&mut st.data.migrating);
     if pending.is_empty() { return; }
     for p in &pending {
-        let res = migrate::recover(Path::new(&p.src), Path::new(&p.dst));
+        let res = migrate::recover_for(Path::new(&p.src), Path::new(&p.dst), p.link.unwrap_or(true));
         if let Err(e) = &res { log::error!("could not recover the migration of {}: {e}", p.src); }
         note_recovery(st, p, res);
     }
@@ -393,10 +394,10 @@ pub fn start_migration(app: AppHandle, state: State<AppState>, move_id: String, 
     let (apps, label) = apps_for(&move_id);
     let job = Job { src: src.clone(), dst: dst.clone(), link: opts.link, verify: opts.verify, apps, app_label: label };
     let app_dir = app_data(&state);
-    let pending = PendingMigration { move_id: move_id.clone(), src: src.to_string_lossy().to_string(), dst: dst.to_string_lossy().to_string() };
+    let pending = PendingMigration { move_id: move_id.clone(), src: src.to_string_lossy().to_string(), dst: dst.to_string_lossy().to_string(), link: Some(opts.link) };
     // an earlier run of this job cut short during the switch: put the original back first (a
     // finished one is left alone: preflight says it is a link already)
-    if let r @ Recovery::PutBack(_) = migrate::recover(&src, &dst)? {
+    if let r @ Recovery::PutBack(_) = migrate::recover_for(&src, &dst, opts.link)? {
         let mut st = lock(&state.store);
         note_recovery(&mut st, &pending, Ok(r));
         st.save();

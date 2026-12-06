@@ -41,6 +41,8 @@ pub struct PendingMigration {
     pub move_id: String,
     pub src: String,
     pub dst: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
