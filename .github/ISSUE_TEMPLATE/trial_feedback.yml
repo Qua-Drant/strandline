@@ -31,7 +31,7 @@ body:
     attributes:
       label: 试了哪些重点项
       options:
-        - label: 真实大目录迁移（微信文件、Ollama 模型［迁移或搬回后需重启 Ollama 生效］、WSL、Docker、自己的大文件夹等，迁移后打开原来的程序用一用）
+        - label: 真实大目录迁移（微信文件、Ollama 模型［v0.1.4 起改为移动普通目录并写 OLLAMA_MODELS，迁移或搬回后需重启 Ollama 生效；v0.1.3 留下的联接请先搬回再迁移］、WSL、Docker、自己的大文件夹等，迁移后打开原来的程序用一用）
         - label: 撤销（清理后撤销、迁移后「搬回」）
         - label: SmartScreen 或杀毒软件拦截（下载、安装、运行、迁移时）
         - label: Windows 10 上安装和使用
