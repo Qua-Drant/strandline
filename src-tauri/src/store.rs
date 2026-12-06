@@ -16,11 +16,27 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Which store a migration's user environment variable lives in. Chosen once, from the roots of the
+/// scan the migration ran on, and kept with the pending and undo records: recovery and undo use the
+/// recorded store, never the current settings (which may have switched between sandbox and disk).
+/// A record without it is treated as the sandbox file, so it can never reach the real registry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvTarget {
+    /// `sandbox-env.json` in the app-data folder (sandbox scans, tests, custom data folders)
+    #[default]
+    Sandbox,
+    /// the real `HKCU\Environment`
+    Registry,
+}
+
 /// Saved state of a user environment variable (e.g. `HKCU\Environment\OLLAMA_MODELS`) before a
 /// migration modified it, so rollback or undo can restore or remove it accurately.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvBackup {
     pub name: String,
+    #[serde(default)]
+    pub target: EnvTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<String>,
     #[serde(default)]
@@ -44,10 +60,44 @@ pub struct UndoRecord {
     /// user environment variable written by a migration (e.g. `OLLAMA_MODELS`), `None` for legacy / linked moves
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_undo: Option<EnvBackup>,
+    /// how far undoing the migration got: the folder step is saved before and after it runs, so a
+    /// failure or hard kill after the folder is back retries only the environment variable step
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_stage: Option<UndoStage>,
     /// map block ids to mark as cleaned / not cleaned
     #[serde(default)]
     pub blocks: Vec<String>,
     pub at: i64,
+}
+
+/// Progress of undoing a finished migration (`actions::undo_whole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoStage {
+    /// putting the original folder back has started (it may or may not have landed)
+    FilesStarted,
+    /// the original folder is back at its path; only the environment variable step is left
+    FilesDone,
+}
+
+/// What start-up recovery still owes a migration that a hard kill or power cut stopped. Saved
+/// before each step that changes the environment variable, so a second kill or a failed write
+/// leaves a state the next start-up retries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationStage {
+    /// copying or switching; the folders have not been looked at by recovery yet
+    #[default]
+    Running,
+    /// the original folder is back at its path; the environment variable may still point at the copy
+    RollbackEnv,
+    /// the migration finished on disk (backup in the Recycle Bin at this path); the environment
+    /// variable and the undo record are still owed
+    Record { backup: String },
+}
+
+impl MigrationStage {
+    fn is_running(&self) -> bool { *self == MigrationStage::Running }
 }
 
 /// A migration under way: recorded before it starts and dropped when it ends, so that after a hard
@@ -61,6 +111,8 @@ pub struct PendingMigration {
     pub link: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_env: Option<EnvBackup>,
+    #[serde(default, skip_serializing_if = "MigrationStage::is_running")]
+    pub stage: MigrationStage,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

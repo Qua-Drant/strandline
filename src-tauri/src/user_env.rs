@@ -2,7 +2,7 @@
 //! test isolation: unit tests, integration tests, sandbox scans and `STRANDLINE_DATA_DIR` sessions
 //! only ever read and write a JSON file in the app-data folder, never the host Windows Registry.
 
-use crate::store::EnvBackup;
+use crate::store::{EnvBackup, EnvTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,6 +22,17 @@ pub enum EnvUndoOutcome {
     Removed,
     Restored(String),
     KeptThirdParty(String),
+    /// nothing of this migration's was there to take back (the variable is unset or already the old value)
+    Unchanged,
+}
+
+/// What writing a migration's value did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvApply {
+    /// written; with any system-wide (`HKLM`) value of the same name that could shadow it
+    Written(Option<String>),
+    /// the user pointed it somewhere else after the snapshot: left alone
+    KeptThirdParty(String),
 }
 
 pub trait EnvStore: Send + Sync {
@@ -39,22 +50,34 @@ pub fn norm_env_path(raw: &str) -> String {
     s.trim_end_matches('\\').to_lowercase()
 }
 
-/// True whenever we must NOT touch the host machine's real `HKCU\Environment` registry:
-/// unit tests, sandbox roots, custom `STRANDLINE_DATA_DIR`, or any store directory outside the real
+/// True whenever this process must NOT touch the host machine's real `HKCU\Environment`, whatever a
+/// record says: unit tests, a custom `STRANDLINE_DATA_DIR`, or any store directory outside the real
 /// `%APPDATA%\Strandline`.
-pub fn is_isolated(sandbox: bool, app_data: &Path) -> bool {
-    if cfg!(test) || sandbox || std::env::var_os("STRANDLINE_DATA_DIR").is_some() {
+pub fn host_isolated(app_data: &Path) -> bool {
+    if cfg!(test) || std::env::var_os("STRANDLINE_DATA_DIR").is_some() {
         return true;
     }
     let real = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Strandline");
     norm_env_path(&app_data.to_string_lossy()) != norm_env_path(&real.to_string_lossy())
 }
 
-pub fn env_store_for(sandbox: bool, app_data: &Path) -> Box<dyn EnvStore> {
-    if is_isolated(sandbox, app_data) {
-        Box::new(FileEnvStore::new(app_data.to_path_buf()))
-    } else {
-        Box::new(RealRegistryEnv)
+/// The store a new migration writes to: the sandbox file for a sandbox scan (`Roots::sandbox` of the
+/// scan the migration runs on, not the current settings) or an isolated process, else the registry.
+pub fn target_for(sandbox: bool, app_data: &Path) -> EnvTarget {
+    if sandbox || host_isolated(app_data) { EnvTarget::Sandbox } else { EnvTarget::Registry }
+}
+
+/// The store a recorded migration is recovered or undone through: the one it recorded, except that
+/// an isolated process never reaches the registry.
+pub fn resolve(recorded: EnvTarget, host_isolated: bool) -> EnvTarget {
+    if host_isolated { EnvTarget::Sandbox } else { recorded }
+}
+
+/// The store for `recorded` in this process (see [`resolve`]).
+pub fn env_store_at(recorded: EnvTarget, app_data: &Path) -> Box<dyn EnvStore> {
+    match resolve(recorded, host_isolated(app_data)) {
+        EnvTarget::Sandbox => Box::new(FileEnvStore::new(app_data.to_path_buf())),
+        EnvTarget::Registry => Box::new(RealRegistryEnv),
     }
 }
 
@@ -199,13 +222,18 @@ impl EnvStore for RealRegistryEnv {
         }
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
+        use winreg::enums::KEY_SET_VALUE;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok((env_key, _)) = hkcu.create_subkey("Environment") {
-            match env_key.delete_value(name) {
-                Ok(()) => broadcast_env_change(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("删不掉用户环境变量 {name}：{e}")),
-            }
+        let env_key = match hkcu.open_subkey_with_flags("Environment", KEY_SET_VALUE) {
+            Ok(k) => k,
+            // no Environment key at all: there is no value to remove
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("打不开注册表 HKCU\\Environment：{e}")),
+        };
+        match env_key.delete_value(name) {
+            Ok(()) => broadcast_env_change(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删不掉用户环境变量 {name}：{e}")),
         }
         Ok(())
     }
@@ -239,7 +267,7 @@ pub fn env_var_for_move(move_id: &str) -> Option<&'static str> {
 
 /// Check `HKCU\Environment\OLLAMA_MODELS` before migrating `m_ollama`: refuse to overwrite a
 /// non-empty third-party path (neither `src` nor `dst`), and capture the prior state for rollback/undo.
-pub fn preflight_env(env: &dyn EnvStore, move_id: &str, src: &Path, dst: &Path) -> Result<Option<EnvBackup>, String> {
+pub fn preflight_env(env: &dyn EnvStore, target: EnvTarget, move_id: &str, src: &Path, dst: &Path) -> Result<Option<EnvBackup>, String> {
     let Some(var) = env_var_for_move(move_id) else { return Ok(None) };
     let cur = env.get_user(var)?;
     if let Some(v) = &cur {
@@ -258,41 +286,74 @@ pub fn preflight_env(env: &dyn EnvStore, move_id: &str, src: &Path, dst: &Path) 
     }
     Ok(Some(EnvBackup {
         name: var.to_string(),
+        target,
         prev: cur.as_ref().map(|v| v.value.clone()),
         expand_sz: cur.as_ref().is_some_and(|v| v.expand_sz),
         set_to: dst.to_string_lossy().to_string(),
     }))
 }
 
-/// Set `OLLAMA_MODELS = dst` ( preserving `REG_SZ` for the concrete target path ) and report any
-/// system-wide (`HKLM`) `OLLAMA_MODELS` value that could shadow or interact with it.
-pub fn apply_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<Option<String>, String> {
-    let expand_sz = eb.set_to.contains('%');
-    env.set_user(&eb.name, &EnvVal { value: eb.set_to.clone(), expand_sz })?;
-    Ok(env.get_system(&eb.name))
+/// Who the current value belongs to, measured against a migration's snapshot.
+enum Owner {
+    Unset,
+    /// the value this migration writes (`set_to`)
+    Ours,
+    /// the value it found before it started (`prev`)
+    Prior,
+    /// anything else: the user (or another program) set it since the snapshot
+    Other(String),
 }
 
-/// Symmetrically revert `OLLAMA_MODELS` to `eb.prev` when an interrupted switch rolls back (`PutBack`).
-pub fn rollback_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<(), String> {
-    match &eb.prev {
-        Some(prev) => env.set_user(&eb.name, &EnvVal { value: prev.clone(), expand_sz: eb.expand_sz }),
-        None => env.remove_user(&eb.name),
+fn owner(cur: Option<&EnvVal>, eb: &EnvBackup) -> Owner {
+    let Some(v) = cur.filter(|v| !v.value.trim().is_empty()) else { return Owner::Unset };
+    let n = norm_env_path(v.value.trim());
+    if n == norm_env_path(&eb.set_to) {
+        Owner::Ours
+    } else if eb.prev.as_deref().is_some_and(|p| !p.trim().is_empty() && n == norm_env_path(p)) {
+        Owner::Prior
+    } else {
+        Owner::Other(v.value.clone())
+    }
+}
+
+/// Set `OLLAMA_MODELS = dst` (`REG_SZ` for the concrete target path) unless the current value is
+/// neither the snapshot taken before the migration nor already `dst`: a path the user chose while
+/// the copy ran (or before a restart finished the migration) is never overwritten.
+pub fn apply_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvApply, String> {
+    if let Owner::Other(v) = owner(env.get_user(&eb.name)?.as_ref(), eb) {
+        return Ok(EnvApply::KeptThirdParty(v));
+    }
+    let expand_sz = eb.set_to.contains('%');
+    env.set_user(&eb.name, &EnvVal { value: eb.set_to.clone(), expand_sz })?;
+    Ok(EnvApply::Written(env.get_system(&eb.name)))
+}
+
+/// Take back what [`apply_env`] wrote when an interrupted switch rolls back (`PutBack`): only while
+/// the variable still holds this migration's value. Unset or the old value: nothing to do. Anything
+/// else is the user's: kept.
+pub fn rollback_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvUndoOutcome, String> {
+    match owner(env.get_user(&eb.name)?.as_ref(), eb) {
+        Owner::Unset | Owner::Prior => Ok(EnvUndoOutcome::Unchanged),
+        Owner::Other(v) => Ok(EnvUndoOutcome::KeptThirdParty(v)),
+        Owner::Ours => match &eb.prev {
+            Some(prev) if norm_env_path(prev) == norm_env_path(&eb.set_to) => Ok(EnvUndoOutcome::Unchanged),
+            Some(prev) => {
+                env.set_user(&eb.name, &EnvVal { value: prev.clone(), expand_sz: eb.expand_sz })?;
+                Ok(EnvUndoOutcome::Restored(prev.clone()))
+            }
+            None => {
+                env.remove_user(&eb.name)?;
+                Ok(EnvUndoOutcome::Removed)
+            }
+        },
     }
 }
 
 /// Restore or remove `OLLAMA_MODELS` after `migrate::undo` put `src` back, without overwriting a
 /// third-party path the user set in the meantime.
 pub fn undo_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvUndoOutcome, String> {
-    if let Some(v) = env.get_user(&eb.name)? {
-        let trimmed = v.value.trim();
-        if !trimmed.is_empty() {
-            let cur_n = norm_env_path(trimmed);
-            let is_dst = cur_n == norm_env_path(&eb.set_to);
-            let is_prev = eb.prev.as_deref().is_some_and(|p| !p.trim().is_empty() && cur_n == norm_env_path(p));
-            if !is_dst && !is_prev {
-                return Ok(EnvUndoOutcome::KeptThirdParty(v.value));
-            }
-        }
+    if let Owner::Other(v) = owner(env.get_user(&eb.name)?.as_ref(), eb) {
+        return Ok(EnvUndoOutcome::KeptThirdParty(v));
     }
     match &eb.prev {
         Some(prev) => {
@@ -308,6 +369,61 @@ pub fn undo_env(env: &dyn EnvStore, eb: &EnvBackup) -> Result<EnvUndoOutcome, St
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn eb(prev: Option<&str>, set_to: &str) -> EnvBackup {
+        EnvBackup { name: OLLAMA_MODELS_VAR.into(), prev: prev.map(String::from), set_to: set_to.into(), ..Default::default() }
+    }
+
+    fn val(v: &str) -> EnvVal { EnvVal { value: v.into(), expand_sz: false } }
+
+    /// Recovery and undo use the store a migration recorded, never the current settings; an
+    /// isolated process (tests, custom data folder) never reaches the registry whatever is recorded.
+    #[test]
+    fn the_store_is_the_recorded_one_and_isolation_always_wins() {
+        assert_eq!(resolve(EnvTarget::Registry, false), EnvTarget::Registry);
+        assert_eq!(resolve(EnvTarget::Sandbox, false), EnvTarget::Sandbox);
+        assert_eq!(resolve(EnvTarget::Registry, true), EnvTarget::Sandbox);
+        let d = crate::testutil::tmp();
+        assert!(host_isolated(d.path()));
+        assert_eq!(target_for(true, d.path()), EnvTarget::Sandbox);
+        assert_eq!(target_for(false, d.path()), EnvTarget::Sandbox, "tests are isolated");
+        // a record without the field (written before it existed) is the sandbox file
+        let old: EnvBackup = serde_json::from_str(r#"{"name":"OLLAMA_MODELS","set_to":"D:\\Ollama\\models"}"#).unwrap();
+        assert_eq!(old.target, EnvTarget::Sandbox);
+        let reg: EnvBackup = serde_json::from_str(r#"{"name":"OLLAMA_MODELS","target":"registry"}"#).unwrap();
+        assert_eq!(reg.target, EnvTarget::Registry);
+    }
+
+    /// Committing and rolling back only touch a value this migration owns: a third path set after
+    /// the snapshot is kept by both; a rollback finding the old value (or nothing) does nothing.
+    #[test]
+    fn commit_and_rollback_never_overwrite_a_value_set_after_the_snapshot() {
+        let d = crate::testutil::tmp();
+        let env = FileEnvStore::new(d.path().to_path_buf());
+        let b = eb(Some(r"C:\Users\u\.ollama\models"), r"D:\Ollama\models");
+        // the user changed it while the copy ran
+        env.set_user(OLLAMA_MODELS_VAR, &val(r"E:\Mine")).unwrap();
+        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::KeptThirdParty(r"E:\Mine".into()));
+        assert_eq!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::KeptThirdParty(r"E:\Mine".into()));
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"E:\Mine")));
+        // still the snapshot: written; then rolled back to the snapshot
+        env.set_user(OLLAMA_MODELS_VAR, &val(r"C:\Users\u\.ollama\models")).unwrap();
+        assert_eq!(apply_env(&env, &b).unwrap(), EnvApply::Written(None));
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"D:\Ollama\models")));
+        assert!(matches!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::Restored(_)));
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), Some(val(r"C:\Users\u\.ollama\models")));
+        // a second rollback (retry after a kill) finds the old value: nothing to do
+        assert_eq!(rollback_env(&env, &b).unwrap(), EnvUndoOutcome::Unchanged);
+        // unset before the migration: a rollback removes only our value
+        let b2 = eb(None, r"D:\Ollama\models");
+        env.remove_user(OLLAMA_MODELS_VAR).unwrap();
+        assert_eq!(rollback_env(&env, &b2).unwrap(), EnvUndoOutcome::Unchanged);
+        apply_env(&env, &b2).unwrap();
+        assert_eq!(rollback_env(&env, &b2).unwrap(), EnvUndoOutcome::Removed);
+        assert_eq!(env.get_user(OLLAMA_MODELS_VAR).unwrap(), None);
+    }
+
     #[test]
     fn never_uses_blocking_send_message_w_anywhere() {
         for (name, src) in [

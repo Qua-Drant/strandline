@@ -87,6 +87,20 @@ pub struct Finish {
     /// backup path that went to the Recycle Bin (for undo)
     pub recycled_backup: Option<PathBuf>,
     pub linked: bool,
+    /// `.part` files an interrupted `0.1.2` run may have left in the target, moved aside (never
+    /// deleted, never recycled: the old journal cannot prove they were its own) to this folder
+    /// beside the target, and how many
+    pub set_aside: Option<(PathBuf, usize)>,
+}
+
+/// What a migration does to the outside world once its content is proven (the user environment
+/// variable for Ollama), and how to take it back.
+pub struct Commit<'a> {
+    /// right after the content check of the backup in the Recycle Bin passes (99.9%), before the
+    /// journal is removed; an error rolls the migration back
+    pub apply: &'a dyn Fn() -> Result<(), String>,
+    /// takes back what `apply` did when the migration is rolled back after it
+    pub revert: &'a dyn Fn() -> Result<(), String>,
 }
 
 /// Environment probes, injectable for tests.
@@ -299,6 +313,37 @@ fn legacy_inline_parts(src: &Path, dst: &Path, current: &std::collections::BTree
     stale
 }
 
+/// The folder beside the target where `.part` files of a `0.1.2` run are set aside:
+/// `.<name>.strandline-legacy-parts`, `…parts2`… (outside the target, so they never show in it).
+fn legacy_parts_dir(dst: &Path, n: u32) -> PathBuf {
+    let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    dst.with_file_name(if n <= 1 { format!(".{name}.strandline-legacy-parts") } else { format!(".{name}.strandline-legacy-parts{n}") })
+}
+
+/// Move `files` (under `dst`) into a new folder of this run's own beside the target, keeping their
+/// paths relative to `dst`. A `0.1.2` journal never recorded which `.part` name its run actually
+/// created (it skipped a name already taken), so a file matching one may be the user's: it is kept
+/// whole on the same volume for the user to check, not recycled. Returns the folder.
+fn set_aside_legacy_parts(dst: &Path, files: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut dir = None;
+    for n in 1..=1000 {
+        let d = legacy_parts_dir(dst, n);
+        match fs::create_dir(&d) {
+            Ok(()) => { dir = Some(d); break; }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("建不了存放旧版临时文件的文件夹 {}：{e}", d.display())),
+        }
+    }
+    let dir = dir.ok_or_else(|| format!("{} 旁边存放旧版临时文件的文件夹名都被占用了", dst.display()))?;
+    for f in files {
+        let rel = f.strip_prefix(dst).map_err(|e| format!("{}：{e}", f.display()))?;
+        let to = dir.join(rel);
+        if let Some(p) = to.parent() { fs::create_dir_all(p).map_err(|e| format!("建不了 {}：{e}", p.display()))?; }
+        rename_retry(f, &to).map_err(|e| format!("没能把上次旧版迁移可能留下的临时文件 {} 移到 {}（{e}）", f.display(), dir.display()))?;
+    }
+    Ok(dir)
+}
+
 /// Remove what an interrupted run left in its own folder for temporary files: files named
 /// `<number>.part`, the only names `OwnTemp::create_in` gives. Nothing else in it is touched.
 fn clear_parts(dir: &Path) {
@@ -327,6 +372,7 @@ fn load_journal(path: &Path) -> Result<Option<Journal>, String> {
 enum FailAt {
     MidWrite,
     BeforeRename,
+    RemoveJournal,
 }
 
 #[cfg(test)]
@@ -364,6 +410,24 @@ fn write_journal(path: &Path, j: &Journal) -> Result<(), String> {
         .and_then(|_| fail_point(FailAt::BeforeRename))
         .and_then(|_| part.place(path))
         .map_err(|e| format!("写不了迁移日志 {}：{e}", path.display()))
+}
+
+/// Remove the journal once the migration is done, retrying for a few seconds (antivirus or the
+/// indexer may hold it). A journal that is already gone counts as removed.
+fn remove_journal(path: &Path) -> std::io::Result<()> {
+    let mut wait = 100;
+    for i in 0..=8 {
+        match fail_point(FailAt::RemoveJournal).and_then(|_| fs::remove_file(path)) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if i < 8 && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+                std::thread::sleep(Duration::from_millis(wait));
+                wait = (wait * 2).min(2000);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the last try returns")
 }
 
 fn hex(b: &[u8]) -> String {
@@ -681,8 +745,8 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
     run_with_commit(job, target, app_data, ctl, probes, emit, None)
 }
 
-/// [`run`], calling `after_verify` right after the post-recycle content check passes (99.9%) and
-/// before the journal is removed.
+/// [`run`], calling `commit.apply` right after the post-recycle content check passes (99.9%) and
+/// before the journal is removed, and `commit.revert` if the migration is rolled back after that.
 pub fn run_with_commit(
     job: &Job,
     target: &Roots,
@@ -690,7 +754,7 @@ pub fn run_with_commit(
     ctl: &Control,
     probes: &Probes,
     mut emit: impl FnMut(Event),
-    after_verify: Option<&dyn Fn() -> Result<(), String>>,
+    commit: Option<&Commit>,
 ) -> Result<Finish, String> {
     guard::check_write(&job.src, target, app_data).map_err(|b| format!("源文件夹不能迁移：{b}"))?;
     // an earlier run of this job cut short during the switch (hard kill, power cut): put the
@@ -716,12 +780,13 @@ pub fn run_with_commit(
         .collect::<Result<_, _>>()?;
     let current: std::collections::BTreeSet<&RelKey> = rels.iter().collect();
 
+    let mut set_aside = None;
     if legacy_resumed {
         let stale = legacy_inline_parts(src, dst, &current, &journal);
-        if !stale.is_empty()
-            && let Some(s) = recycle::recycle(&stale, target, app_data).skipped.first() {
-                return Err(format!("没能把上次旧版迁移留下的临时文件 {} 移进回收站（{}），原文件夹没动", s.name, s.reason));
-            }
+        if !stale.is_empty() {
+            let d = set_aside_legacy_parts(dst, &stale).map_err(|e| format!("{e}。原文件夹没动"))?;
+            set_aside = Some((d, stale.len()));
+        }
     }
 
     let parts = own_parts_dir(dst, &mut journal)?;
@@ -893,10 +958,9 @@ pub fn run_with_commit(
         return Err(format!("旧文件夹没能移进回收站（{why}），无法确认切换期间没有程序改过它，迁移已停止，原文件夹已放回 {}。新位置的副本保留，处理好之后重试会接着迁移", src.display()));
     }
     emit(Event::Progress(98.5));
-    let last = recycle::in_bin(&backup).and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
-        if i % 16 == 0 { emit(Event::Progress(98.5 + 1.4 * i as f64 / n_files as f64)); }
-    }));
-    if let Err(e) = last {
+    // something failed after the backup reached the Recycle Bin: bring it back and give the
+    // original its name back. Returns the error to report.
+    let roll_back_from_bin = |e: String, journal: &mut Journal| -> String {
         if let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
             .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
             // leave the old path empty rather than pointing at a copy that is not the latest
@@ -904,30 +968,36 @@ pub fn run_with_commit(
                 let _ = junction::delete(src);
                 let _ = fs::remove_dir(src);
             }
-            return Err(format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display()));
+            return format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display());
         }
-        put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
-        unswitch(&mut journal);
-        return Err(e);
+        if let Err(e2) = put_back() {
+            return format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display());
+        }
+        unswitch(journal);
+        e
+    };
+    let last = recycle::in_bin(&backup).and_then(|p| same_as_copy(&p, &copied, &journal.done, &ctl.cancel, |i| {
+        if i % 16 == 0 { emit(Event::Progress(98.5 + 1.4 * i as f64 / n_files as f64)); }
+    }));
+    if let Err(e) = last {
+        return Err(roll_back_from_bin(e, &mut journal));
     }
     emit(Event::Progress(99.9));
-    if let Some(commit_hook) = after_verify
-        && let Err(e) = commit_hook() {
-            if let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
-                .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
-                if job.link {
-                    let _ = junction::delete(src);
-                    let _ = fs::remove_dir(src);
-                }
-                return Err(format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display()));
-            }
-            put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
-            unswitch(&mut journal);
-            return Err(e);
+    if let Some(c) = commit
+        && let Err(e) = (c.apply)() {
+            return Err(roll_back_from_bin(e, &mut journal));
         }
-    let _ = fs::remove_file(&jpath);
+    // a journal left behind would make the next start-up take this finished migration for a switch
+    // cut short: if it cannot go, the migration is rolled back instead of reported done
+    if let Err(e) = remove_journal(&jpath) {
+        let mut e = format!("迁移已核对完，但删不掉迁移日志 {}（{e}），为免下次启动误判，已撤回这次迁移，新位置的副本保留", jpath.display());
+        if let Some(Err(e2)) = commit.map(|c| (c.revert)()) {
+            e.push_str(&format!("；环境变量没能改回（{e2}）"));
+        }
+        return Err(roll_back_from_bin(e, &mut journal));
+    }
     emit(Event::Progress(100.0));
-    Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link })
+    Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link, set_aside })
 }
 
 /// Rename, retrying for a few seconds: antivirus and the search indexer briefly hold files that
@@ -1037,7 +1107,8 @@ pub fn recover_for(src: &Path, dst: &Path, expect_link: bool) -> Result<Recovery
         let finished = if expect_link {
             linked
         } else {
-            !linked && !src.exists() && dst.is_dir() && !is_reparse(dst)
+            // the app may have recreated empty folders at the old path since (Ollama does at start-up)
+            !linked && (fs::symlink_metadata(src).is_err() || has_only_empty_dirs(src)) && dst.is_dir() && !is_reparse(dst)
         };
         if !finished { return Ok(Recovery::Nothing); }
         let b = recycle::newest_recycled_from(parent, |name| backup_index(src, name).is_some())?;
@@ -1090,7 +1161,8 @@ pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
     if !is_reparse(src) && fs::symlink_metadata(src).is_ok() && !has_only_empty_dirs(src) {
         return Err(format!("{} 已经有内容，没有覆盖", src.display()));
     }
-    if from_bin {
+    // an undo cut short after the restore from the bin finds the backup on disk already
+    if from_bin && !backup.exists() {
         let missing = recycle::restore(&[backup.to_path_buf()])?;
         if !missing.is_empty() { return Err(format!("回收站里找不到 {}", backup.display())); }
     }
@@ -1104,6 +1176,14 @@ pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
         return Err(format!("{} 已经有内容，没有覆盖", src.display()));
     }
     rename_retry(backup, src).map_err(|e| format!("没能把原文件夹放回去：{e}"))
+}
+
+/// Whether an undo of the migration of `src` (backup at `backup`) that was cut short already put the
+/// original back: `src` is a real folder with files in it, and the backup is neither on disk nor in
+/// the Recycle Bin any more.
+pub fn undo_landed(src: &Path, backup: &Path, from_bin: bool) -> bool {
+    !is_reparse(src) && src.is_dir() && !has_only_empty_dirs(src) && !backup.exists()
+        && (!from_bin || recycle::in_bin(backup).is_err_and(|e| e.starts_with("回收站里找不到")))
 }
 
 /// Running process names, lower-cased.
@@ -2052,12 +2132,12 @@ mod tests {
     }
 
     /// Cross-version upgrade from 0.1.2 (`parts: None` in an existing journal on disk): inline
-    /// `<rel>.part` and `<rel>.<2..=1000>.part` files left by 0.1.2 for pending source files go to
-    /// the Recycle Bin (never hard-deleted), while `.part` files that also exist in `src`, belong
-    /// to an already-verified file, or match no source file are kept untouched. A fresh run (no
-    /// journal on disk) never touches `.part` files in an empty/existing target either.
+    /// `<rel>.part` and `<rel>.<2..=1000>.part` files matching pending source files cannot be proven
+    /// to be 0.1.2's own (it skipped names already taken), so they are moved whole into a folder
+    /// beside the target, never deleted or recycled, and the result names that folder. `.part` files
+    /// that also exist in `src`, belong to an already-verified file, or match no source file stay.
     #[test]
-    fn legacy_012_journal_recycles_inline_part_leftovers_and_keeps_user_part_files() {
+    fn legacy_012_journal_sets_aside_inline_part_files_of_unclear_ownership() {
         let (_d, r, app) = setup();
         let j = job(&r);
         // User's own `.part` file inside `src`: must be migrated and preserved, never recycled
@@ -2094,16 +2174,21 @@ mod tests {
         fs::write(&unrelated, USERS).unwrap();
         fs::write(&beside_done, USERS).unwrap();
 
-        run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        // a folder of that name is already taken (someone else's): never reused
+        fs::create_dir_all(legacy_parts_dir(&j.dst, 1)).unwrap();
+        fs::write(legacy_parts_dir(&j.dst, 1).join("theirs.txt"), USERS).unwrap();
 
-        // Both 0.1.2 leftovers went to the Recycle Bin (can be restored, proving not fs::remove_file)
-        assert!(!stale1.exists() && !stale2.exists(), "0.1.2 inline .part leftovers cleared from dst");
-        let restored = recycle::restore(&[stale1.clone(), stale2.clone()]).unwrap();
-        assert!(restored.is_empty(), "stale .part files must be in the Recycle Bin, not permanently deleted: missing {restored:?}");
-        assert_eq!(fs::read(&stale1).unwrap(), b"0.1.2 interrupted chunk 1");
-        assert_eq!(fs::read(&stale2).unwrap(), b"0.1.2 interrupted chunk 2");
-        let _ = fs::remove_file(&stale1);
-        let _ = fs::remove_file(&stale2);
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+
+        // Both candidates are out of the target, byte for byte in a new folder beside it, and the
+        // result says where and how many (the Recycle Bin holds neither)
+        let aside = legacy_parts_dir(&j.dst, 2);
+        assert_eq!(fin.set_aside, Some((aside.clone(), 2)));
+        assert!(!stale1.exists() && !stale2.exists(), "candidates are no longer in the target");
+        assert_eq!(fs::read(aside.join("blobs").join("real1.part")).unwrap(), b"0.1.2 interrupted chunk 1");
+        assert_eq!(fs::read(aside.join("blobs").join("real2.2.part")).unwrap(), b"0.1.2 interrupted chunk 2");
+        assert!(recycle::in_bin(&stale1).is_err() && recycle::in_bin(&stale2).is_err(), "never sent to the Recycle Bin");
+        assert_eq!(crate::testutil::names(&legacy_parts_dir(&j.dst, 1)), ["theirs.txt"], "the taken folder is untouched");
 
         // Unrelated `.part`, `.part` beside already-completed real0, and `src`'s own `keep-me.part` stay
         assert_eq!(fs::read(&unrelated).ok().as_deref(), Some(USERS));
@@ -2170,12 +2255,71 @@ mod tests {
         let j = Job { link: false, ..job(&r) };
         let before = tree_hashes(&j.src);
         let fail_hook = || Err("模拟写环境变量失败".to_string());
-        let err = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&fail_hook))
+        let revert = || Ok(());
+        let err = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &fail_hook, revert: &revert }))
             .expect_err("commit hook failure at 99.9% must fail the migration");
         assert!(err.contains("模拟写环境变量失败"), "{err}");
         assert!(j.src.is_dir() && !is_reparse(&j.src), "original folder restored from Recycle Bin to src");
         assert_eq!(tree_hashes(&j.src), before, "original content intact");
         assert!(backups_on_disk(&j.src).is_empty(), "no .strandline-old left beside src");
+    }
+
+    /// Scenario F for an unlinked move (journal gone, record not saved yet) after Ollama recreated
+    /// an empty folder skeleton at the old path: still recognised as finished, so the record is made.
+    #[test]
+    fn unlinked_scenario_f_is_recognised_after_the_app_recreates_empty_folders() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        fs::create_dir_all(j.src.join("manifests").join("registry")).unwrap();
+        assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::Finished(fin.recycled_backup.clone().unwrap()));
+        // a real file there is not a skeleton: nothing is assumed
+        fs::write(j.src.join("blobs").join("new.bin"), b"x").unwrap();
+        assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::Nothing);
+    }
+
+    /// A journal that cannot be removed at the end would make the next start-up take the finished
+    /// migration for a switch cut short: the migration is rolled back (original back from the bin,
+    /// the commit reverted) and reported failed, never done.
+    #[test]
+    fn a_journal_that_cannot_be_removed_rolls_the_migration_back() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let before = tree_hashes(&j.src);
+        let applied = AtomicUsize::new(0);
+        let reverted = AtomicUsize::new(0);
+        let apply = || { applied.fetch_add(1, Ordering::Relaxed); Ok(()) };
+        let revert = || { reverted.fetch_add(1, Ordering::Relaxed); Ok(()) };
+        FAIL_AT.with(|f| f.set(Some(FailAt::RemoveJournal)));
+        let res = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&Commit { apply: &apply, revert: &revert }));
+        FAIL_AT.with(|f| f.set(None));
+        let err = res.expect_err("must not report done");
+        assert!(err.contains("删不掉迁移日志"), "{err}");
+        assert_eq!((applied.load(Ordering::Relaxed), reverted.load(Ordering::Relaxed)), (1, 1));
+        assert!(j.src.is_dir() && !is_reparse(&j.src) && tree_hashes(&j.src) == before, "original back at its path");
+        assert!(backups_on_disk(&j.src).is_empty());
+        // the journal that stayed no longer claims a switch: a start-up does nothing to the folders
+        assert_eq!(recover_for(&j.src, &j.dst, false).unwrap(), Recovery::Nothing);
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        assert!(!j.src.exists() && tree_hashes(&j.dst) == before && fin.recycled_backup.is_some(), "a retry finishes");
+    }
+
+    /// An undo cut short after the original landed is recognised, and one cut short between the
+    /// restore from the bin and the rename picks up the backup on disk.
+    #[test]
+    fn an_undo_cut_short_is_recognised_or_finished() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let before = tree_hashes(&j.src);
+        let backup = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap().recycled_backup.unwrap();
+        assert!(!undo_landed(&j.src, &backup, true));
+        // killed right after the restore from the bin, before the rename
+        assert!(recycle::restore(std::slice::from_ref(&backup)).unwrap().is_empty());
+        assert!(!undo_landed(&j.src, &backup, true));
+        undo(&j.src, &backup, true).expect("a backup already on disk is put back");
+        assert_eq!(tree_hashes(&j.src), before);
+        assert!(undo_landed(&j.src, &backup, true), "the original is back and the backup gone");
     }
 
     #[test]
