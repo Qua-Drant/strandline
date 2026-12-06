@@ -13,7 +13,9 @@ Object.assign(globalThis, {
   },
 });
 
+import { readFileSync } from 'node:fs';
 import { layoutMap, tw, type MapItems } from '../../src/lib/treemap.ts';
+import { migrationOpts } from '../../src/lib/util.ts';
 import { MockDiskService } from '../../src/services/mock/mockService.ts';
 import type { Cat, MigrationProgress } from '../../src/services/types.ts';
 
@@ -90,4 +92,21 @@ test('MockDiskService supports custom rule lifecycle, clean/undo, and migration 
   assert.equal(await svc.getMigrationStatus(), null);
   assert.equal(events.at(-1)?.state, 'cancelled');
   off();
+});
+
+test('migrationOpts clamps link=false for unlinked plans (m_ollama) and Map.tsx uses it', async () => {
+  // Plan with link=false must NEVER request a junction, even when linkOff has no entry for it
+  assert.deepEqual(migrationOpts({ id: 'm_ollama', link: false }, {}, {}), { link: false, verify: false });
+  assert.deepEqual(migrationOpts({ id: 'm_ollama', link: false }, { m_ollama: false }, { m_ollama: true }), { link: false, verify: true });
+  // Plan with link=true defaults to link=true and respects linkOff
+  assert.deepEqual(migrationOpts({ id: 'm_wx', link: true }, {}, {}), { link: true, verify: false });
+  assert.deepEqual(migrationOpts({ id: 'm_wx', link: true }, { m_wx: true }, {}), { link: false, verify: false });
+
+  const svc = new MockDiskService();
+  const model = await svc.getMapModel('C');
+  const ollama = model.moves.find((m) => m.id === 'm_ollama');
+  assert.ok(ollama && ollama.link === false && ollama.to === 'D:\\Ollama\\models');
+
+  const mapSrc = readFileSync(new URL('../../src/pages/Map.tsx', import.meta.url), 'utf8');
+  assert.ok(mapSrc.includes('migrationOpts(m, st.linkOff, st.verify)'), 'Map.tsx startMove must clamp options via migrationOpts');
 });

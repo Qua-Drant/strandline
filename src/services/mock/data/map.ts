@@ -761,15 +761,15 @@ export const MOVES: Move[] = [
   ],
   "frm": "%USERPROFILE%\\.ollama\\models",
   "to": "D:\\Ollama\\models",
-  "how": "移动模型文件夹，并设置环境变量 OLLAMA_MODELS",
+  "how": "直接移动模型目录并写入用户环境变量 OLLAMA_MODELS，重启 Ollama 后生效（迁后新下载的模型留在新目录）",
   "mins": "约 6 分钟",
   "link": false,
   "verify": "完成后验证模型可用性",
   "steps": [
-   "退出 Ollama",
-   "把 models 文件夹移到 {to}",
-   "设置环境变量 OLLAMA_MODELS",
-   "重新启动 Ollama"
+   "确认 Ollama 没有运行（正在运行会自动暂停，退出后点重试）",
+   "分块复制到 {to} 并逐个核对校验和，原目录备份进回收站",
+   "写入用户环境变量 OLLAMA_MODELS 指向 {to}",
+   "重新启动 Ollama 生效（迁后新下载的模型留在 {to}；撤销时搬回并还原环境变量）"
   ],
   "generic": false
  },

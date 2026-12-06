@@ -16,6 +16,19 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Saved state of a user environment variable (e.g. `HKCU\Environment\OLLAMA_MODELS`) before a
+/// migration modified it, so rollback or undo can restore or remove it accurately.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvBackup {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    #[serde(default)]
+    pub expand_sz: bool,
+    #[serde(default)]
+    pub set_to: String,
+}
+
 /// What undoing one receipt needs: where each recycled item came from.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UndoRecord {
@@ -28,6 +41,9 @@ pub struct UndoRecord {
     /// a finished migration: (original path, backup path, backup is in the Recycle Bin)
     #[serde(default)]
     pub migration: Option<(String, String, bool)>,
+    /// user environment variable written by a migration (e.g. `OLLAMA_MODELS`), `None` for legacy / linked moves
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_undo: Option<EnvBackup>,
     /// map block ids to mark as cleaned / not cleaned
     #[serde(default)]
     pub blocks: Vec<String>,
@@ -43,6 +59,8 @@ pub struct PendingMigration {
     pub dst: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_env: Option<EnvBackup>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

@@ -677,7 +677,21 @@ pub fn preflight(job: &Job, target: &Roots, app_data: &Path, probes: &Probes) ->
 }
 
 /// Run (or resume) a migration. `emit` receives progress; returns the result when finished.
-pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &Probes, mut emit: impl FnMut(Event)) -> Result<Finish, String> {
+pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &Probes, emit: impl FnMut(Event)) -> Result<Finish, String> {
+    run_with_commit(job, target, app_data, ctl, probes, emit, None)
+}
+
+/// [`run`], calling `after_verify` right after the post-recycle content check passes (99.9%) and
+/// before the journal is removed.
+pub fn run_with_commit(
+    job: &Job,
+    target: &Roots,
+    app_data: &Path,
+    ctl: &Control,
+    probes: &Probes,
+    mut emit: impl FnMut(Event),
+    after_verify: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Finish, String> {
     guard::check_write(&job.src, target, app_data).map_err(|b| format!("源文件夹不能迁移：{b}"))?;
     // an earlier run of this job cut short during the switch (hard kill, power cut): put the
     // original back first. A finished one is left alone (preflight then says it is a link already)
@@ -896,6 +910,21 @@ pub fn run(job: &Job, target: &Roots, app_data: &Path, ctl: &Control, probes: &P
         unswitch(&mut journal);
         return Err(e);
     }
+    emit(Event::Progress(99.9));
+    if let Some(commit_hook) = after_verify
+        && let Err(e) = commit_hook() {
+            if let Err(e2) = recycle::restore(std::slice::from_ref(&backup))
+                .and_then(|missing| if missing.is_empty() { Ok(()) } else { Err("回收站里找不到它".into()) }) {
+                if job.link {
+                    let _ = junction::delete(src);
+                    let _ = fs::remove_dir(src);
+                }
+                return Err(format!("{e}。原文件夹在回收站里（原位置 {}），没能自动还原（{e2}）：请从回收站还原它，再把它改名为 {}", backup.display(), src.display()));
+            }
+            put_back().map_err(|e2| format!("{e}；但没能把原文件夹改回名字（{e2}）。原数据在 {}", backup.display()))?;
+            unswitch(&mut journal);
+            return Err(e);
+        }
     let _ = fs::remove_file(&jpath);
     emit(Event::Progress(100.0));
     Ok(Finish { bytes: done_bytes, kept_backup: None, recycled_backup: Some(backup), linked: job.link })
@@ -1048,9 +1077,19 @@ pub fn recover_for(src: &Path, dst: &Path, expect_link: bool) -> Result<Recovery
     Ok(Recovery::PutBack(backup))
 }
 
+fn has_only_empty_dirs(dir: &Path) -> bool {
+    if is_reparse(dir) || !dir.is_dir() { return false; }
+    jwalk::WalkDir::new(dir).follow_links(false).skip_hidden(false)
+        .into_iter().all(|e| e.is_ok_and(|x| x.file_type.is_dir() && (x.depth == 0 || !is_reparse(&x.path()))))
+}
+
 /// Undo a finished migration: remove the junction and put the original folder back.
+/// Empty directory skeletons an app auto-created at `src` give way; any real file refuses to overwrite.
 /// The copy at the new location is left in place (nothing is deleted).
 pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
+    if !is_reparse(src) && fs::symlink_metadata(src).is_ok() && !has_only_empty_dirs(src) {
+        return Err(format!("{} 已经有内容，没有覆盖", src.display()));
+    }
     if from_bin {
         let missing = recycle::restore(&[backup.to_path_buf()])?;
         if !missing.is_empty() { return Err(format!("回收站里找不到 {}", backup.display())); }
@@ -1061,7 +1100,7 @@ pub fn undo(src: &Path, backup: &Path, from_bin: bool) -> Result<(), String> {
     if is_reparse(src) {
         junction::delete(src).map_err(|e| format!("删不掉联接：{e}"))?;
         let _ = fs::remove_dir(src);
-    } else if src.exists() {
+    } else if fs::symlink_metadata(src).is_ok() && !remove_empty_tree(src) {
         return Err(format!("{} 已经有内容，没有覆盖", src.display()));
     }
     rename_retry(backup, src).map_err(|e| format!("没能把原文件夹放回去：{e}"))
@@ -1914,7 +1953,7 @@ mod tests {
         for (name, from, to) in [("C check", 96.0001, 98.0), ("C2 app recreated", 96.0001, 98.0), ("D junction made", 98.0, 98.5), ("E backup in the bin", 98.5, 99.99), ("F journal removed", 100.0, f64::MAX)] {
             let (d, r, app, before) = crash_setup();
             let j = job(&r);
-            let pending = PendingMigration { move_id: "m_ollama".into(), src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string(), link: Some(true) };
+            let pending = PendingMigration { move_id: "m_ollama".into(), src: j.src.to_string_lossy().to_string(), dst: j.dst.to_string_lossy().to_string(), link: Some(true), ..Default::default() };
             let store_dir = d.path().join("store");
             let mut st = Store::open(store_dir.clone());
             st.data.migrating.push(pending);
@@ -2091,6 +2130,7 @@ mod tests {
                 src: j.src.to_string_lossy().to_string(),
                 dst: j.dst.to_string_lossy().to_string(),
                 link: Some(false),
+                ..Default::default()
             };
             let store_dir = d.path().join("store");
             let mut st = Store::open(store_dir.clone());
@@ -2122,6 +2162,43 @@ mod tests {
                 assert!(!fin.linked && !j.src.exists() && tree_hashes(&j.dst) == before, "{name}: retry finished unlinked");
             }
         }
+    }
+
+    #[test]
+    fn failed_post_verify_commit_hook_puts_original_back_from_recycle_bin() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let before = tree_hashes(&j.src);
+        let fail_hook = || Err("模拟写环境变量失败".to_string());
+        let err = run_with_commit(&j, &r, &app, &Control::default(), &no_probes(), |_| {}, Some(&fail_hook))
+            .expect_err("commit hook failure at 99.9% must fail the migration");
+        assert!(err.contains("模拟写环境变量失败"), "{err}");
+        assert!(j.src.is_dir() && !is_reparse(&j.src), "original folder restored from Recycle Bin to src");
+        assert_eq!(tree_hashes(&j.src), before, "original content intact");
+        assert!(backups_on_disk(&j.src).is_empty(), "no .strandline-old left beside src");
+    }
+
+    #[test]
+    fn undo_clears_recreated_empty_skeleton_and_refuses_non_empty_dir() {
+        let (_d, r, app) = setup();
+        let j = Job { link: false, ..job(&r) };
+        let before = tree_hashes(&j.src);
+        let fin = run(&j, &r, &app, &Control::default(), &no_probes(), |_| {}).unwrap();
+        let backup = fin.recycled_backup.unwrap();
+
+        // 1. Real new file at `src`: undo must refuse WITHOUT losing the backup in the Recycle Bin
+        fs::create_dir_all(j.src.join("blobs")).unwrap();
+        let user_file = j.src.join("blobs").join("pulled-later.bin");
+        fs::write(&user_file, b"do not overwrite").unwrap();
+        let err = undo(&j.src, &backup, true).expect_err("must refuse when src holds a real file");
+        assert!(err.contains("已经有内容"), "{err}");
+        assert_eq!(fs::read(&user_file).unwrap(), b"do not overwrite");
+
+        // 2. Remove the file so only empty folder skeleton (`blobs/`, `manifests/v2`) remains: undo clears skeleton and restores
+        fs::remove_file(&user_file).unwrap();
+        fs::create_dir_all(j.src.join("manifests").join("v2")).unwrap();
+        undo(&j.src, &backup, true).expect("empty folder skeleton must give way on undo");
+        assert_eq!(tree_hashes(&j.src), before);
     }
 }
 

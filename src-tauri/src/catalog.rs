@@ -264,12 +264,13 @@ pub fn best_target(drives: &[DriveInfo], source: &str) -> Option<String> {
 }
 
 fn move_plan(id: &str, name: &str, cells: Vec<String>, src: &Path, to: String, gb: f64) -> Move {
+    let link = id != "m_ollama";
     let (app, how): (Option<&str>, &str) = match id {
         "m_wx" => (Some("微信"), "复制并校验后，在原处留目录联接，微信照常打开"),
         "m_qq" => (Some("QQ"), "复制并校验后，在原处留目录联接，QQ 聊天记录照常打开"),
         "m_docker" => (Some("Docker Desktop"), "复制并校验后，在原处留目录联接；也可以用 Docker 自带的 Disk image location"),
         "m_wsl" => (Some("WSL"), "复制并校验后，在原处留目录联接；需要先 wsl --shutdown"),
-        "m_ollama" => (Some("Ollama"), "复制并校验后，在原处留目录联接，模型路径不用改"),
+        "m_ollama" => (Some("Ollama"), "直接移动模型目录并写入用户环境变量 OLLAMA_MODELS，重启 Ollama 后生效（迁后新下载的模型留在新目录）"),
         "m_lmstudio" => (Some("LM Studio"), "复制并校验后，在原处留目录联接，模型目录不用重设"),
         "m_jianying" => (Some("剪映"), "复制并校验后，在原处留目录联接，草稿工程照常打开"),
         _ => (None, "复制并校验后，在原处留目录联接，原路径照常可用"),
@@ -278,12 +279,19 @@ fn move_plan(id: &str, name: &str, cells: Vec<String>, src: &Path, to: String, g
     if let Some(a) = app {
         steps.push(format!("确认 {a} 没有运行（正在运行会自动暂停，退出后点重试）"));
     }
-    steps.push("检查 {to} 所在磁盘的剩余空间".to_string());
-    steps.push("分块复制到 {to}，逐个文件核对大小与 BLAKE3 校验和".to_string());
-    steps.push("把原文件夹改名备份，在原处建立指向 {to} 的目录联接".to_string());
-    steps.push("确认能从原路径读到文件后，把备份移入回收站".to_string());
+    if id == "m_ollama" {
+        steps.push("检查 {to} 所在磁盘的剩余空间与已有 OLLAMA_MODELS 配置".to_string());
+        steps.push("分块复制到 {to}，逐个文件核对大小与 BLAKE3 校验和".to_string());
+        steps.push("把原文件夹移入回收站备份，写入用户环境变量 OLLAMA_MODELS 指向 {to}".to_string());
+        steps.push("重启 Ollama 使新目录生效（迁后新下载的模型留在 {to}；撤销时搬回并还原环境变量）".to_string());
+    } else {
+        steps.push("检查 {to} 所在磁盘的剩余空间".to_string());
+        steps.push("分块复制到 {to}，逐个文件核对大小与 BLAKE3 校验和".to_string());
+        steps.push("把原文件夹改名备份，在原处建立指向 {to} 的目录联接".to_string());
+        steps.push("确认能从原路径读到文件后，把备份移入回收站".to_string());
+    }
     Move {
-        id: id.into(), name: name.into(), cells, frm: display(src), to, how: how.into(), mins: mins_label(gb), link: true,
+        id: id.into(), name: name.into(), cells, frm: display(src), to, how: how.into(), mins: mins_label(gb), link,
         verify: "完成后再从新位置读回全部文件，重新核对校验和".into(), steps, generic: app.is_none(),
     }
 }
@@ -380,7 +388,13 @@ pub fn build(scan: &ScanResult, drive: &DriveInfo, drives: &[DriveInfo], cleaned
         let src = plans.get(&l.id).and_then(|p: &Plan| p.paths.first().cloned()).unwrap_or_default();
         let folder = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| l.name.clone());
         let to = if r.sandbox {
-            display(&r.drive.join("_moved").join(&folder))
+            if l.move_id == "m_ollama" {
+                display(&r.drive.join("_moved").join("Ollama").join(&folder))
+            } else {
+                display(&r.drive.join("_moved").join(&folder))
+            }
+        } else if l.move_id == "m_ollama" {
+            target.as_ref().map(|t| format!("{t}:\\Ollama\\{folder}")).unwrap_or_default()
         } else {
             target.as_ref().map(|t| format!("{t}:\\{folder}")).unwrap_or_default()
         };
@@ -422,8 +436,20 @@ mod tests {
         // migration plans stay inside the sandbox
         let m = b.model.moves.iter().find(|m| m.id == "m_ollama").expect("ollama move");
         assert!(m.to.contains("_moved"), "{}", m.to);
+        assert!(!m.link, "m_ollama must be unlinked (moves folder + sets OLLAMA_MODELS)");
         assert!(b.foam.contains(&"pip".to_string()) && b.foam.contains(&"temp".to_string()));
         assert!(b.rows.iter().all(|r| r.level != "L4"));
         assert!(b.model.cats.iter().any(|c| c.id == "user" && c.items.iter().any(|i| i.starts_with("user"))), "Datasets / Projects");
+
+        // On a real drive, m_ollama defaults to D:\Ollama\models (distinct from LM Studio's D:\models)
+        let mut real_roots = Roots::for_sandbox(&root);
+        real_roots.sandbox = false;
+        let real_scan = crate::scan::ScanResult { roots: real_roots, ..res };
+        let c_drive = DriveInfo { id: "C".into(), name: "系统盘".into(), total: 200.0, free: 40.0, free30: 50.0 };
+        let d_drive = DriveInfo { id: "D".into(), name: "数据盘".into(), total: 500.0, free: 400.0, free30: 400.0 };
+        let b_real = build(&real_scan, &c_drive, &[c_drive.clone(), d_drive], &HashSet::new(), vec![], "12:00".into());
+        let m_real = b_real.model.moves.iter().find(|m| m.id == "m_ollama").expect("real ollama move");
+        assert_eq!(m_real.to, r"D:\Ollama\models");
+        assert!(!m_real.link && m_real.how.contains("OLLAMA_MODELS"));
     }
 }

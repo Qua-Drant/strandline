@@ -3,7 +3,7 @@ import { Icon } from '../components/Icon';
 import { ALABEL, LVL } from '../lib/labels';
 import { sound } from '../lib/sound';
 import { layoutMap, MINW, tw, type Box, type MapItems } from '../lib/treemap';
-import { ATMO_TEXT, atmoOf, clamp, cx } from '../lib/util';
+import { ATMO_TEXT, atmoOf, clamp, cx, migrationOpts } from '../lib/util';
 import { PATHS } from '../routes';
 import { diskService } from '../services/diskService';
 import { skippedToast } from '../services/receipts';
@@ -256,7 +256,7 @@ export function MapPage() {
     if (!m) return;
     const st = sref.current;
     set((p) => ({ moving: m.id, movingTo: driveOf(to) || 'D', toEdits: { ...p.toEdits, [m.id]: to }, mp: 0, paused: false, overlay: null, editing: false }));
-    diskService.startMigration(m.id, to, { link: !st.linkOff[m.id], verify: !!st.verify[m.id] }).catch((e) => {
+    diskService.startMigration(m.id, to, migrationOpts(m, st.linkOff, st.verify)).catch((e) => {
       set({ moving: null, mp: 0 });
       pushToast({ kind: 'err', title: '迁移没有开始', sub: String(e) }, 9000);
     });
@@ -1003,7 +1003,9 @@ export function MapPage() {
               <ol style={{ margin: 0, paddingInlineStart: '1.25rem', display: 'grid', gap: '0.25rem', lineHeight: 1.5 }}>{mv.steps.map((t) => <li key={t}>{t}</li>)}</ol>
             </div>
             <div style={{ display: 'grid', gap: '0.375rem' }}>
-              {mv.m.link && <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}><span className="cbx"><input type="checkbox" className="cbx-in" checked={!s.linkOff[mv.m.id]} onChange={() => set((p) => ({ linkOff: { ...p.linkOff, [mv.m.id]: !p.linkOff[mv.m.id] } }))} /><span className="cbx-box" aria-hidden="true"><Icon name="check" size={10} /></span></span>原路径保留目录联接</label>}
+              {mv.m.link
+                ? <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}><span className="cbx"><input type="checkbox" className="cbx-in" checked={!s.linkOff[mv.m.id]} onChange={() => set((p) => ({ linkOff: { ...p.linkOff, [mv.m.id]: !p.linkOff[mv.m.id] } }))} /><span className="cbx-box" aria-hidden="true"><Icon name="check" size={10} /></span></span>原路径保留目录联接</label>
+                : <span className="muted" style={{ fontSize: '0.75rem' }}>此项不建立目录联接：{mv.m.how}</span>}
               <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}><span className="cbx"><input type="checkbox" className="cbx-in" checked={!!s.verify[mv.m.id]} onChange={() => set((p) => ({ verify: { ...p.verify, [mv.m.id]: !p.verify[mv.m.id] } }))} /><span className="cbx-box" aria-hidden="true"><Icon name="check" size={10} /></span></span>{mv.m.verify}</label>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
