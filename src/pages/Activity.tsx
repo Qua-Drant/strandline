@@ -52,7 +52,16 @@ export function Activity() {
                   </div>
                   <div className="ev-r">
                     <span className="mono ev-amt">{e.amount}</span>
-                    {!!e.undo && !un && <button type="button" className="link-btn small" onClick={async () => { await diskService.undoActivity(e.id); await reload(); pushToast({ kind: 'ok', title: '已' + e.undo.replace(/^撤销.*/, '撤销'), sub: e.title }, 5000); }}>{e.undo}</button>}
+                    {!!e.undo && !un && <button type="button" className="link-btn small" onClick={async () => {
+                      try {
+                        await diskService.undoActivity(e.id);
+                        await reload();
+                        const sub = e.detail.includes('OLLAMA_MODELS') ? `${e.title} · 重启 Ollama 后生效；新位置副本保留` : e.title;
+                        pushToast({ kind: 'ok', title: '已' + e.undo.replace(/^撤销.*/, '撤销'), sub }, 6000);
+                      } catch (err) {
+                        pushToast({ kind: 'err', title: '没能撤销', sub: String(err) }, 8000);
+                      }
+                    }}>{e.undo}</button>}
                     {(un || (!e.undo && e.kind !== 'scan' && e.kind !== 'note')) && <span className="muted small">{un ? '已撤销' : '不可撤销'}</span>}
                   </div>
                   {isOpen && e.items.length > 0 && (

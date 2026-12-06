@@ -18,3 +18,9 @@ export type Atmo = 'hi' | 'mid' | 'lo';
 /** Space state of a drive: under 12% free is tight, under 20% is getting tight. */
 export const atmoOf = (free: number, total: number): Atmo => (free / total < 0.12 ? 'hi' : free / total < 0.2 ? 'mid' : 'lo');
 export const ATMO_TEXT: Record<Atmo, string> = { hi: '空间紧张', mid: '空间偏紧', lo: '空间充足' };
+
+/** Build backend migration options from a plan and UI toggles (`link` clamped to `m.link`). */
+export const migrationOpts = (m: { id: string; link: boolean }, linkOff: Record<string, boolean>, verify: Record<string, boolean>) => ({
+  link: m.link && !linkOff[m.id],
+  verify: !!verify[m.id],
+});

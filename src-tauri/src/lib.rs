@@ -14,6 +14,7 @@ pub mod sandbox;
 pub mod scan;
 pub mod store;
 pub mod timefmt;
+pub mod user_env;
 pub mod winfs;
 #[cfg(test)]
 mod testutil;
