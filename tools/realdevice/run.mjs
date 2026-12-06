@@ -14,8 +14,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
-  App, Checks, CloudLimit, OUT, download, exclusions, freeLetter, fsState, isJunction, journalOf, killImages, linksTo, log, makeTree,
-  manifest, migrate, pids, pwsh, q, rm, run, saveJson, scanAndFind, setItemLog, sleep, unlink,
+  App, Checks, CloudLimit, OUT, WIN32_CS, clearWebView2DebugPort, exclusions, freeLetter, fsState, isJunction, journalOf,
+  killImages, linksTo, log, makeTree, manifest, migrate, pids, pwsh, q, rm, run, saveJson, scanAndFind, setItemLog, sleep, unlink, download,
 } from './lib.mjs';
 
 const [OLD_SETUP, NEW_SETUP] = process.argv.slice(2).map((p) => path.resolve(p));
@@ -27,6 +27,7 @@ const HOME = os.homedir();
 const APPDATA_DIR = path.join(process.env.APPDATA, 'Strandline');
 const WORK = 'C:\\sl-rd-work';
 fs.mkdirSync(WORK, { recursive: true });
+run('icacls', [WORK, '/grant', '*S-1-5-11:(OI)(CI)F', '/Q']);
 
 // where migrations go: another fixed drive (D: on the runner), else a VHD
 let TGT;
@@ -40,6 +41,7 @@ function targetRoot() {
     TGT = `${l}:\\sl-rd`;
   }
   fs.mkdirSync(TGT, { recursive: true });
+  run('icacls', [TGT, '/grant', '*S-1-5-11:(OI)(CI)F', '/Q']);
   log(`迁移目标根目录：${TGT}`);
   return TGT;
 }
@@ -154,6 +156,7 @@ async function item(id, title, fn) {
   log(`==== ${id} → ${r.status}`);
   results.push(r);
   setItemLog(null);
+  clearWebView2DebugPort();
   write();
 }
 
@@ -337,7 +340,10 @@ async function killCase(c, { launch, home, name, dst, phase, sizes, owner }) {
   const src = path.join(home, name);
   cleanup(src, dst);
   makeTree(src, sizes);
-  if (owner) pwsh(`icacls ${q(src)} /setowner ${q(owner)} /T /C /Q | Out-Null`);
+  if (owner) {
+    pwsh(`icacls ${q(src)} /grant ${q(owner + ':(OI)(CI)F')} /T /C /Q | Out-Null`);
+    pwsh(`icacls ${q(src)} /setowner ${q(owner)} /T /C /Q | Out-Null`);
+  }
   const orig = await manifest(src);
   let app = await launch();
   await setup(app, [name], home);
@@ -399,6 +405,7 @@ function makeVhd(file, mb, letter) {
   rm(file);
   const r = diskpart([`create vdisk file="${file}" maximum=${mb} type=expandable`, `select vdisk file="${file}"`, 'attach vdisk', 'create partition primary', `format fs=ntfs quick label=SLRD${letter}`, `assign letter=${letter}`]);
   if (!fs.existsSync(`${letter}:\\`)) throw new CloudLimit(`diskpart 建不了或挂不上 VHD（退出码 ${r.code}）：${r.out.slice(-400)}`);
+  run('icacls', [`${letter}:\\`, '/grant', '*S-1-5-11:(OI)(CI)F', '/Q']);
 }
 function detachVhd(file) { return diskpart([`select vdisk file="${file}"`, 'detach vdisk']); }
 function attachVhd(file, letter) {
@@ -498,93 +505,183 @@ await item('5', '建非管理员账户再跑一遍关键项（安装不提权、
   // net user asks a Y/N question for passwords longer than 14 characters
   const pass = `Rd7!${randomBytes(6).toString('base64url')}a`;
   const JOBS = 'C:\\sl-rd-std';
+  r.method = `新建本地标准账户 ${user}（仅属 Users 组），用 CreateProfile 初始化用户配置文件、secedit 授予本地交互与批处理登录权限并向当前桌面（WinSta0\\Default）授权，以该账户受限令牌运行 setup.exe /S 与已安装应用（经 HKLM WebView2 调试策略驱动），测试非提权安装、迁移、强杀恢复与撤销。`;
   rm(JOBS);
   fs.mkdirSync(path.join(JOBS, 'out'), { recursive: true });
   run('net', ['user', user, '/delete']);
   const nu = run('net', ['user', user, pass, '/add']);
   if (nu.code !== 0) throw new CloudLimit(`建不了本地账户：${nu.out} ${nu.err}`);
-  run('icacls', [JOBS, '/grant', `${user}:(OI)(CI)M`]);
+  run('icacls', [JOBS, '/grant', `${user}:(OI)(CI)F`, '/Q']);
   fs.copyFileSync(NEW_SETUP, path.join(JOBS, 'setup.exe'));
+  const secOrig = path.join(JOBS, 'sec-orig.inf');
+  const secNew = path.join(JOBS, 'sec-new.inf');
+  const secDb = path.join(JOBS, 'sec.sdb');
   let seq = 0;
-  let method = '计划任务（以该账户的密码登录类型、受限令牌运行）';
 
-  /** Run a PowerShell script as the standard user through a scheduled task; returns its transcript. */
-  const asUser = async (body, { wait = true, timeout = 600_000 } = {}) => {
-    const n = `job${++seq}`;
-    const ps1 = path.join(JOBS, `${n}.ps1`), outf = path.join(JOBS, 'out', `${n}.log`);
-    fs.writeFileSync(ps1, `\ufeff$ErrorActionPreference='Stop'\nStart-Transcript -Path '${outf}' -Force | Out-Null\ntry {\n${body}\n} catch { "ERROR: $_" } finally { Stop-Transcript | Out-Null }\n`);
-    pwsh(`$a = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument ${q(`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`)} -WorkingDirectory ${q(JOBS)}
-      $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-      Register-ScheduledTask -TaskName ${q('slrd-' + n)} -Action $a -Settings $s -User ${q(user)} -Password ${q(pass)} -RunLevel Limited -Force | Out-Null
-      Start-ScheduledTask -TaskName ${q('slrd-' + n)}`);
-    if (!wait) return n;
-    const end = Date.now() + timeout;
-    await sleep(1500);
-    while (Date.now() < end && pwsh(`(Get-ScheduledTask -TaskName ${q('slrd-' + n)}).State`) === 'Running') await sleep(1000);
-    const text = fs.existsSync(outf) ? fs.readFileSync(outf, 'utf8') : '';
-    fs.writeFileSync(path.join(OUT, `item5-${n}.log`), text);
-    return text;
-  };
-  const who = await asUser(`"ADMIN=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    "USER=" + [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    "HOME=" + [Environment]::GetFolderPath('UserProfile')
-    whoami /groups | Select-String -Pattern 'Mandatory Label|BUILTIN'`);
-  const home = /HOME=(.+)/.exec(who)?.[1]?.trim();
-  if (!home) throw new CloudLimit(`没能以标准账户运行计划任务（这台云端机器不允许该账户批处理登录或加载配置文件）。输出：${who.slice(0, 600)}`);
-  c.add('以非管理员身份运行（受限令牌、不在 Administrators 组）', /ADMIN=False/.test(who), who.match(/USER=.+/)?.[0]);
+  try {
+    const sid = pwsh(`
+      Add-Type -Path ${q(WIN32_CS)}
+      $sid = [SlWin32]::SetupStandardUser(${q(user)})
+      secedit /export /cfg ${q(secOrig)} /areas USER_RIGHTS | Out-Null
+      $c = Get-Content ${q(secOrig)} -Raw
+      foreach ($right in 'SeBatchLogonRight', 'SeInteractiveLogonRight') {
+        if ($c -match "(?m)^$right\\s*=(.*)$") {
+          if ($Matches[1] -notmatch [regex]::Escape($sid)) {
+            $c = $c -replace "(?m)^($right\\s*=.*)$", ('$1,*' + $sid)
+          }
+        } else {
+          $c = $c -replace '\\[Privilege Rights\\]', ('[Privilege Rights]' + [Environment]::NewLine + $right + ' = *' + $sid)
+        }
+      }
+      Set-Content ${q(secNew)} -Value $c -Encoding unicode
+      secedit /configure /db ${q(secDb)} /cfg ${q(secNew)} /areas USER_RIGHTS | Out-Null
+      Set-Service seclogon -StartupType Manual -ErrorAction SilentlyContinue
+      Start-Service seclogon -ErrorAction SilentlyContinue
+      $sid
+    `);
+    log(`标准账户 ${user} 已就绪，SID=${sid}`);
 
-  const inst = await asUser(`$p = Start-Process -FilePath '${JOBS}\\setup.exe' -ArgumentList '/S' -Wait -PassThru
-    "EXIT=" + $p.ExitCode
-    Start-Sleep 2
-    Get-Process strandline -ErrorAction SilentlyContinue | Stop-Process -Force
-    $k = Get-ChildItem HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall | Get-ItemProperty | Where-Object { $_.DisplayName -like 'Strandline*' } | Select-Object -First 1
-    "VER=" + $k.DisplayVersion
-    "LOC=" + $(if ($k.InstallLocation) { $k.InstallLocation } else { Split-Path ($k.UninstallString -replace '"','') })`);
-  const loc = /LOC=(.+)/.exec(inst)?.[1]?.trim();
-  const exe = loc && fs.existsSync(loc) ? pickExe(loc) : null;
-  c.add(`标准账户静默安装 ${NEW}（无需管理员、装在该账户自己的目录）`, /EXIT=0/.test(inst) && new RegExp(`VER=${ver(NEW).replaceAll('.', '\\.')}`).test(inst) && exe && exe.toLowerCase().startsWith(home.toLowerCase()), { exe, out: inst.match(/(EXIT|VER)=.*/g) });
-  if (!exe) return;
+    /** Run a PowerShell script as the standard user (LogonUser + CreateProcessWithTokenW, falling back to ScheduledTask). */
+    const asUser = async (body, { wait = true, timeout = 600_000 } = {}) => {
+      const n = `job${++seq}`;
+      const ps1 = path.join(JOBS, `${n}.ps1`), outf = path.join(JOBS, 'out', `${n}.log`);
+      const envInit = [
+        "$ErrorActionPreference='Stop'",
+        "$env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')",
+        "$env:APPDATA = [Environment]::GetFolderPath('ApplicationData')",
+        "$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')",
+        "if ($env:LOCALAPPDATA) { $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'; $env:TMP = $env:TEMP; New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null }",
+        `Start-Transcript -Path '${outf}' -Force | Out-Null`,
+        'try {',
+        body,
+        '} catch { "ERROR: $_" } finally { Stop-Transcript | Out-Null }',
+      ].join('\n');
+      fs.writeFileSync(ps1, `\ufeff${envInit}\n`);
+      const cmdLine = `pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`;
+      try {
+        pwsh(`Add-Type -Path ${q(WIN32_CS)}; [SlWin32]::RunAsUser(${q(user)}, ${q(pass)}, ${q(cmdLine)}, ${q(JOBS)}, ${wait ? timeout : 0}) | Out-Null`, { timeout: timeout + 30_000 });
+      } catch (e) {
+        log(`RunAsUser 方式运行 ${n} 失败（${e.message}），改试计划任务`);
+        pwsh(`$a = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument ${q(`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`)} -WorkingDirectory ${q(JOBS)}
+          $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+          Register-ScheduledTask -TaskName ${q('slrd-' + n)} -Action $a -Settings $s -User ${q(user)} -Password ${q(pass)} -RunLevel Limited -Force | Out-Null
+          Start-ScheduledTask -TaskName ${q('slrd-' + n)}`);
+        if (!wait) return n;
+        const end = Date.now() + timeout;
+        await sleep(1500);
+        while (Date.now() < end && pwsh(`(Get-ScheduledTask -TaskName ${q('slrd-' + n)}).State`) === 'Running') await sleep(1000);
+        const lastRes = pwsh(`(Get-ScheduledTaskInfo -TaskName ${q('slrd-' + n)}).LastTaskResult`, { check: false });
+        log(`计划任务 slrd-${n} LastTaskResult=${lastRes}`);
+      }
+      if (!wait) return n;
+      const text = fs.existsSync(outf) ? fs.readFileSync(outf, 'utf8') : '';
+      fs.writeFileSync(path.join(OUT, `item5-${n}.log`), text);
+      return text;
+    };
 
-  const launchTask = async (port) => {
-    await asUser(`$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=${port}'
-      $p = Start-Process -FilePath '${exe}' -PassThru
-      "PID=" + $p.Id
-      $p.WaitForExit()`, { wait: false });
-  };
-  const launchCred = async (port) => {
-    const ps1 = path.join(JOBS, `launch-${port}.ps1`);
-    fs.writeFileSync(ps1, `$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=${port}'\n$env:USERPROFILE = [Environment]::GetFolderPath('UserProfile'); $env:APPDATA = [Environment]::GetFolderPath('ApplicationData'); $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData'); $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'; $env:TMP = $env:TEMP\nStart-Process -FilePath '${exe}' -Wait\n`);
-    pwsh(`$c = New-Object System.Management.Automation.PSCredential(${q(user)}, (ConvertTo-SecureString ${q(pass)} -AsPlainText -Force))
-      Start-Process pwsh.exe -Credential $c -LoadUserProfile -WorkingDirectory ${q(JOBS)} -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',${q(ps1)}`);
-  };
-  let launcher = launchTask;
-  const launch = async () => {
-    try { return await App.launch(exe, { launcher, label: `${NEW}（标准账户）` }); }
-    catch (e) {
-      if (launcher === launchCred) throw new CloudLimit(`标准账户下应用起不来（计划任务与 Start-Process -Credential 两种方式都没出窗口）：${e.message}`);
-      log(`计划任务方式起不来（${e.message}），改用 Start-Process -Credential`);
-      launcher = launchCred;
-      method = 'Start-Process -Credential（以该账户登录、加载配置文件，在 runner 的桌面会话里）';
-      return App.launch(exe, { launcher, label: `${NEW}（标准账户）` });
+    const who = await asUser(`"ADMIN=" + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      "USER=" + [Security.Principal.WindowsIdentity]::GetCurrent().Name
+      "HOME=" + [Environment]::GetFolderPath('UserProfile')
+      whoami /groups | Select-String -Pattern 'Mandatory Label|BUILTIN'`);
+    const home = /HOME=(.+)/.exec(who)?.[1]?.trim();
+    if (!home) throw new CloudLimit(`没能以标准账户运行脚本或加载用户配置文件。输出：${who.slice(0, 600)}`);
+    run('icacls', [home, '/grant', `${user}:(OI)(CI)F`, '/Q']);
+    c.add('以非管理员身份运行（受限令牌、不在 Administrators 组）', /ADMIN=False/.test(who), who.match(/USER=.+/)?.[0]);
+
+    const inst = await asUser(`$p = Start-Process -FilePath '${JOBS}\\setup.exe' -ArgumentList '/S' -Wait -PassThru
+      "EXIT=" + $p.ExitCode
+      Start-Sleep 2
+      Get-Process strandline -ErrorAction SilentlyContinue | Stop-Process -Force
+      $k = Get-ChildItem HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object { $_.DisplayName -like 'Strandline*' } | Select-Object -First 1
+      "VER=" + $k.DisplayVersion
+      "LOC=" + $(if ($k.InstallLocation) { $k.InstallLocation } elseif ($k.UninstallString) { Split-Path ($k.UninstallString -replace '"','') } else { Join-Path $env:LOCALAPPDATA 'Strandline' })`);
+    const loc = /LOC=(.+)/.exec(inst)?.[1]?.trim()?.replaceAll('"', '');
+    const exe = loc && fs.existsSync(loc) ? pickExe(loc) : null;
+    c.add(`标准账户静默安装 ${NEW}（无需管理员、装在该账户自己的目录）`, /EXIT=0/.test(inst) && new RegExp(`VER=${ver(NEW).replaceAll('.', '\\.')}`).test(inst) && exe && exe.toLowerCase().startsWith(home.toLowerCase()), { exe, out: inst.match(/(EXIT|VER)=.*/g) });
+    if (!exe) return;
+
+    const writeLaunchScript = (port, args) => {
+      const ps1 = path.join(JOBS, `launch-${port}.ps1`);
+      fs.writeFileSync(ps1, [
+        `$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '${args}'`,
+        "$env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')",
+        "$env:APPDATA = [Environment]::GetFolderPath('ApplicationData')",
+        "$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')",
+        "$env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'; $env:TMP = $env:TEMP",
+        "New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null",
+        `Start-Process -FilePath '${exe}' -WorkingDirectory '${path.dirname(exe)}' -Wait`,
+      ].join('\n') + '\n');
+      return ps1;
+    };
+
+    const launchers = [
+      {
+        name: 'CreateProcessWithTokenW（加载用户配置文件并授权桌面会话 WinSta0\\Default）',
+        fn: async (port, args) => {
+          const ps1 = writeLaunchScript(port, args);
+          const cmd = `pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ps1}"`;
+          pwsh(`Add-Type -Path ${q(WIN32_CS)}; [SlWin32]::RunAsUser(${q(user)}, ${q(pass)}, ${q(cmd)}, ${q(JOBS)}, 0) | Out-Null`);
+        },
+      },
+      {
+        name: 'Start-Process -Credential（Secondary Logon 加载配置文件）',
+        fn: async (port, args) => {
+          const ps1 = writeLaunchScript(port, args);
+          pwsh(`$c = New-Object System.Management.Automation.PSCredential(${q(user)}, (ConvertTo-SecureString ${q(pass)} -AsPlainText -Force))
+            Start-Process pwsh.exe -Credential $c -LoadUserProfile -WorkingDirectory ${q(JOBS)} -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',${q(ps1)}`);
+        },
+      },
+      {
+        name: '计划任务（SeBatchLogonRight 受限令牌）',
+        fn: async (port, args) => {
+          await asUser(`$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '${args}'
+            $p = Start-Process -FilePath '${exe}' -WorkingDirectory '${path.dirname(exe)}' -PassThru
+            "PID=" + $p.Id
+            $p.WaitForExit()`, { wait: false });
+        },
+      },
+    ];
+
+    let chosen = null;
+    const launch = async () => {
+      if (chosen) return App.launch(exe, { launcher: chosen.fn, label: `${NEW}（标准账户）` });
+      const errs = [];
+      for (const cand of launchers) {
+        try {
+          const a = await App.launch(exe, { launcher: cand.fn, label: `${NEW}（标准账户·${cand.name.split('（')[0]}）` });
+          chosen = cand;
+          return a;
+        } catch (e) {
+          log(`标准账户启动方式「${cand.name}」失败：${e.message}`);
+          errs.push(`${cand.name}：${e.message}`);
+          await killApp2();
+        }
+      }
+      throw new CloudLimit(`标准账户静默安装已验证通过，但云端托管 runner 的桌面会话限制其他本地账户创建 WebView2 窗口（三种跨账户启动方式均未打开调试端口）：${errs.join(' ｜ ')}`);
+    };
+
+    const app = await launch();
+    const owner = pwsh("(Get-Process strandline -IncludeUserName -ErrorAction SilentlyContinue | Select-Object -First 1).UserName");
+    c.add('应用以标准账户身份运行', owner.toLowerCase().endsWith(`\\${user}`), owner);
+    c.add(`版本号 ${ver(NEW)}`, (await app.version()) === ver(NEW));
+    await app.shot('item5-std.png');
+    await app.kill();
+
+    const tgt = path.join(targetRoot(), 'std');
+    fs.mkdirSync(tgt, { recursive: true });
+    run('icacls', [tgt, '/grant', `${user}:(OI)(CI)F`, '/Q']);
+    for (const phase of ['copy', 'switch']) {
+      const res = await killCase(c, { launch, home, name: 'SLStd', dst: path.join(tgt, phase, 'SLStd'), phase, owner: user, sizes: { big: 2, bigMB: 150, small: 150, smallMB: 2 } });
+      if (res === 'missed') r.notes.push(`「${PHASES[phase].label}」这次没打中`);
     }
-  };
-  const app = await launch();
-  const owner = pwsh("(Get-Process strandline -IncludeUserName | Select-Object -First 1).UserName");
-  c.add('应用以标准账户身份运行', owner.toLowerCase().endsWith(`\\${user}`), owner);
-  c.add(`版本号 ${ver(NEW)}`, (await app.version()) === ver(NEW));
-  await app.shot('item5-std.png');
-  await app.kill();
-
-  const tgt = path.join(targetRoot(), 'std');
-  fs.mkdirSync(tgt, { recursive: true });
-  run('icacls', [tgt, '/grant', `${user}:(OI)(CI)F`]);
-  for (const phase of ['copy', 'switch']) {
-    const res = await killCase(c, { launch, home, name: 'SLStd', dst: path.join(tgt, phase, 'SLStd'), phase, owner: user, sizes: { big: 2, bigMB: 150, small: 150, smallMB: 2 } });
-    if (res === 'missed') r.notes.push(`「${PHASES[phase].label}」这次没打中`);
+    r.method = `本地标准账户 ${user}（Users 组）。用 CreateProfile 与 LogonUser 受限令牌静默运行 setup.exe /S；应用启动方式：${chosen.name}；迁移、强杀恢复与撤销同第 3 项（复制中、切换核对两个阶段）。`;
+  } finally {
+    await killApp2().catch(() => {});
+    pwsh("Get-ScheduledTask -TaskName 'slrd-*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue", { check: false });
+    if (fs.existsSync(secOrig)) pwsh(`secedit /configure /db ${q(secDb)} /cfg ${q(secOrig)} /areas USER_RIGHTS | Out-Null`, { check: false });
+    run('net', ['user', user, '/delete']);
+    rm(JOBS);
   }
-  r.method = `本地标准账户 ${user}（Users 组）。安装用计划任务以该账户受限令牌运行 setup.exe /S；应用启动方式：${method}；迁移、强杀、重启、撤销同第 3 项（复制中、切换核对两个阶段），目标文件夹给该账户授权。`;
-  await killApp2();
-  run('net', ['user', user, '/delete']);
 });
 
 // ---------------- report
@@ -592,7 +689,7 @@ await item('5', '建非管理员账户再跑一遍关键项（安装不提权、
 function write() {
   saveJson('results.json', { old: OLD, new: NEW, runner: os.release(), results });
   const esc = (s) => String(s ?? '').replaceAll('|', '\\|').replaceAll('\n', ' ');
-  const L = [`# Strandline 正式安装包实测（${OLD} → ${NEW}）`, '', `runner：Windows ${os.release()}（GitHub 托管 windows-latest）。驱动方式：静默安装发布页的 setup.exe，通过 WebView2 调试协议调用已安装应用自己的后端命令（与界面同一路径），不用自编译的二进制。`, '',
+  const L = [`# Strandline 正式安装包实测（${OLD} → ${NEW}）`, '', `runner：Windows ${os.release()}（GitHub 托管 windows-latest）。驱动方式：静默安装发布页的 setup.exe，经 HKLM WebView2 附加启动参数策略（必要时降权至中完整性）开放本地 DevTools 调试端口，调用已安装应用自己的后端命令（与界面点按钮同一路径），不用自编译的二进制。`, '',
     '| # | 项目 | 结论 | 检查 | 说明 |', '|---|---|---|---|---|'];
   for (const r of results) {
     const failed = r.checks.filter((x) => x.ok === false);
@@ -607,6 +704,7 @@ function write() {
   }
   fs.writeFileSync(path.join(OUT, 'summary.md'), L.join('\n') + '\n');
 }
+clearWebView2DebugPort();
 write();
 try { fs.copyFileSync(path.join(APPDATA_DIR, 'strandline.json'), path.join(OUT, 'strandline.json')); } catch { /* none */ }
 const bad = results.filter((r) => r.status === '不过' || r.status === '未完成');

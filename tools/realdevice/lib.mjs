@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const OUT = path.resolve(process.env.RD_OUT ?? 'rd-out');
+export const WIN32_CS = path.join(import.meta.dirname, 'win32.cs');
 fs.mkdirSync(OUT, { recursive: true });
 const RUN_LOG = path.join(OUT, 'run.log');
 
@@ -62,35 +63,103 @@ export async function killApp() {
 }
 
 // ---------------- the installed app, over the WebView2 DevTools protocol
+// On GitHub-hosted Windows runners processes run elevated (High Integrity), where WebView2 ignores
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS and HKCU overrides. Machine-wide HKLM policy is honored by
+// both elevated and non-elevated processes; if a WebView2 runtime build still blocks remote debugging
+// on elevated hosts, App.launch automatically falls back to launching at Medium Integrity.
+
+const WV2_EDGE_KEY = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge';
+const WV2_ARGS_KEY = `${WV2_EDGE_KEY}\\WebView2\\AdditionalBrowserArguments`;
+const WV2_WOW_ARGS_KEY = 'HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments';
+
+export function setWebView2DebugPort(port) {
+  const args = `--remote-debugging-port=${port} --remote-allow-origins=*`;
+  run('reg', ['add', WV2_EDGE_KEY, '/v', 'RemoteDebuggingAllowed', '/t', 'REG_DWORD', '/d', '1', '/f']);
+  for (const key of [WV2_ARGS_KEY, WV2_WOW_ARGS_KEY]) {
+    run('reg', ['add', key, '/v', '*', '/t', 'REG_SZ', '/d', args, '/f']);
+    run('reg', ['add', key, '/v', 'strandline.exe', '/t', 'REG_SZ', '/d', args, '/f']);
+  }
+  return args;
+}
+
+export function clearWebView2DebugPort() {
+  for (const key of [WV2_ARGS_KEY, WV2_WOW_ARGS_KEY]) run('reg', ['delete', key, '/f']);
+  run('reg', ['delete', WV2_EDGE_KEY, '/v', 'RemoteDebuggingAllowed', '/f']);
+}
+process.on('exit', clearWebView2DebugPort);
+
+export function diagWebView2(port) {
+  return pwsh(`
+    $sl = @(Get-Process strandline -IncludeUserName -ErrorAction SilentlyContinue | Select-Object Id, SessionId, UserName)
+    $wv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue | Select-Object ProcessId, @{N='Cmd';E={($_.CommandLine ?? '').Substring(0, [Math]::Min(240, ($_.CommandLine ?? '').Length))}})
+    $ver = (Get-ItemProperty 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue).pv
+    $allPids = @($sl.Id) + @($wv.ProcessId) | Where-Object { $_ }
+    $ports = if ($allPids) { @(Get-NetTCPConnection -State Listen -OwningProcess $allPids -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess) } else { @() }
+    @{ targetPort = ${port}; runnerSession = (Get-Process -Id $PID).SessionId; wv2Ver = $ver; strandline = $sl; webview2 = $wv; listening = $ports } | ConvertTo-Json -Compress -Depth 4
+  `, { check: false });
+}
+
+function launchMedium(exe, args) {
+  pwsh(`
+    Add-Type -Path ${q(WIN32_CS)}
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = ${q(args)}
+    [SlWin32]::LaunchMedium('"' + ${q(exe)} + '"', ${q(path.dirname(exe))}) | Out-Null
+  `);
+}
+
+async function waitPage(port, timeoutMs) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      const t = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+      const page = t.find((x) => x.type === 'page' && !x.url.startsWith('devtools') && !x.url.startsWith('chrome-extension') && !x.url.startsWith('edge://'));
+      if (page) return page;
+    } catch { /* not up yet */ }
+    await sleep(400);
+  }
+  return null;
+}
 
 let nextPort = 9300;
+let preferMedium = false;
 
 export class App {
   static async launch(exe, { launcher, label = 'app' } = {}) {
     await killApp();
-    const port = nextPort++;
-    if (launcher) await launcher(port);
-    else {
-      const child = spawn(exe, [], { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` }, detached: true, stdio: 'ignore' });
-      child.unref();
+    let port = nextPort++;
+    let args = setWebView2DebugPort(port);
+    let page = null;
+    if (launcher) {
+      await launcher(port, args);
+      page = await waitPage(port, 45_000);
+    } else {
+      if (!preferMedium) {
+        const child = spawn(exe, [], { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: args }, detached: true, stdio: 'ignore' });
+        child.unref();
+        page = await waitPage(port, 35_000);
+        if (!page) {
+          log(`${label}: 提权进程 + HKLM 策略在 35 秒内未连上调试端口 ${port}，切换为中完整性降权启动；诊断：${diagWebView2(port)}`);
+          await killApp();
+          preferMedium = true;
+          port = nextPort++;
+          args = setWebView2DebugPort(port);
+        }
+      }
+      if (!page && preferMedium) {
+        launchMedium(exe, args);
+        page = await waitPage(port, 60_000);
+      }
     }
-    const end = Date.now() + 120_000;
-    let page;
-    while (Date.now() < end && !page) {
-      try {
-        const t = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-        page = t.find((x) => x.type === 'page' && !x.url.startsWith('devtools'));
-      } catch { /* not up yet */ }
-      if (!page) await sleep(500);
-    }
-    if (!page) throw new Error(`${label}: 120 秒内没连上 WebView2 调试端口 ${port}（应用没起来或没有窗口）；进程：${pids('strandline.exe').join(',') || '无'}`);
+    if (!page) throw new Error(`${label}: 没连上 WebView2 调试端口 ${port}；诊断：${diagWebView2(port)}`);
     const app = new App(page.webSocketDebuggerUrl, label);
     await app.open();
     // wait for the Tauri bridge, then listen to migration events
+    let ready = false;
     for (let i = 0; i < 120; i++) {
-      if (await app.eval("typeof window.__TAURI_INTERNALS__?.invoke === 'function'").catch(() => false)) break;
+      if (await app.eval("typeof window.__TAURI_INTERNALS__?.invoke === 'function'").catch(() => false)) { ready = true; break; }
       await sleep(500);
     }
+    if (!ready) throw new Error(`${label}: Tauri IPC 桥未就绪（URL: ${await app.eval('location.href').catch(() => 'unknown')}）`);
     await app.eval(`(async () => {
       window.__rd = [];
       const T = window.__TAURI_INTERNALS__;
@@ -99,7 +168,7 @@ export class App {
       return true;
     })()`);
     app.pid = pids('strandline.exe')[0];
-    log(`${label}: 已启动，pid ${app.pid}，调试端口 ${port}`);
+    log(`${label}: 已启动，pid ${app.pid}，调试端口 ${port}${preferMedium && !launcher ? '（中完整性）' : ''}`);
     return app;
   }
 
@@ -234,6 +303,7 @@ export function exclusions(home, keep) {
 /** Fill `dir` with random-content files: `big` files of `bigMB`, `small` files of `smallMB`, nested folders, an empty folder and a Chinese name. */
 export function makeTree(dir, { big = 0, bigMB = 100, small = 50, smallMB = 1 } = {}) {
   fs.mkdirSync(dir, { recursive: true });
+  run('icacls', [dir, '/grant', '*S-1-5-11:(OI)(CI)F', '/Q']);
   const chunk = randomBytes(4 << 20);
   const write = (p, mb) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });
