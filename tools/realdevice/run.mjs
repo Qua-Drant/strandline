@@ -58,7 +58,12 @@ function installDir(info) {
 function appExe(info) {
   const dir = installDir(info);
   if (!dir || !fs.existsSync(dir)) return null;
-  const n = fs.readdirSync(dir).find((f) => /\.exe$/i.test(f) && !/^uninstall/i.test(f));
+  return pickExe(dir);
+}
+/** The app in an install folder: strandline.exe (the installer also ships uninstall.exe and other tools). */
+function pickExe(dir) {
+  const files = fs.readdirSync(dir).filter((f) => /\.exe$/i.test(f));
+  const n = files.find((f) => f.toLowerCase() === 'strandline.exe') ?? files.find((f) => !/^(uninstall|sandbox-gen)/i.test(f));
   return n ? path.join(dir, n) : null;
 }
 async function install(setup) {
@@ -67,7 +72,7 @@ async function install(setup) {
   await sleep(2000);
   await killApp2();
   const info = installedInfo();
-  log('安装结果', { code: r.code, info });
+  log('安装结果', { code: r.code, info, files: installDir(info) && fs.existsSync(installDir(info)) ? fs.readdirSync(installDir(info)) : null });
   return { code: r.code, info, exe: appExe(info) };
 }
 async function uninstall(info) {
@@ -490,7 +495,8 @@ await item('4', '用 VHD 模拟目标盘：迁移中写满、迁移中途消失'
 // 5. the key items again under a standard (non-admin) account
 await item('5', '建非管理员账户再跑一遍关键项（安装不提权、迁移、强杀恢复、撤销）', async (c, r) => {
   const user = 'slrdstd';
-  const pass = `Rd7!${randomBytes(12).toString('base64url')}a`;
+  // net user asks a Y/N question for passwords longer than 14 characters
+  const pass = `Rd7!${randomBytes(6).toString('base64url')}a`;
   const JOBS = 'C:\\sl-rd-std';
   rm(JOBS);
   fs.mkdirSync(path.join(JOBS, 'out'), { recursive: true });
@@ -535,7 +541,7 @@ await item('5', '建非管理员账户再跑一遍关键项（安装不提权、
     "VER=" + $k.DisplayVersion
     "LOC=" + $(if ($k.InstallLocation) { $k.InstallLocation } else { Split-Path ($k.UninstallString -replace '"','') })`);
   const loc = /LOC=(.+)/.exec(inst)?.[1]?.trim();
-  const exe = loc && fs.existsSync(loc) ? path.join(loc, fs.readdirSync(loc).find((f) => /\.exe$/i.test(f) && !/^uninstall/i.test(f)) ?? '') : null;
+  const exe = loc && fs.existsSync(loc) ? pickExe(loc) : null;
   c.add(`标准账户静默安装 ${NEW}（无需管理员、装在该账户自己的目录）`, /EXIT=0/.test(inst) && new RegExp(`VER=${ver(NEW).replaceAll('.', '\\.')}`).test(inst) && exe && exe.toLowerCase().startsWith(home.toLowerCase()), { exe, out: inst.match(/(EXIT|VER)=.*/g) });
   if (!exe) return;
 
