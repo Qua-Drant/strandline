@@ -186,8 +186,15 @@ pub fn recycle_with(paths: &[PathBuf], target: &Roots, app_data: &Path, bin: &dy
             });
             continue;
         }
-        match trash::delete(p) {
+        let deleted = {
+            #[cfg(test)]
+            let _bin = crate::testutil::recycle_bin_lock();
+            trash::delete(p)
+        };
+        match deleted {
             Ok(()) if !p.exists() => {
+                #[cfg(test)]
+                crate::testutil::note_recycled(p);
                 if let Some(b) = bins.get_mut(&vol) {
                     b.1 = b.1.saturating_add(size);
                 }
@@ -225,6 +232,8 @@ fn friendly(e: &str) -> String {
 
 /// Where the item most recently recycled from `original` now lies inside the Recycle Bin.
 pub fn in_bin(original: &Path) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    let _bin = crate::testutil::recycle_bin_lock();
     let want = original.to_string_lossy().to_lowercase();
     trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?
         .into_iter()
@@ -236,6 +245,8 @@ pub fn in_bin(original: &Path) -> Result<PathBuf, String> {
 
 /// The original path of the item most recently recycled from the folder `dir` whose name passes `keep`.
 pub fn newest_recycled_from(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Option<PathBuf>, String> {
+    #[cfg(test)]
+    let _bin = crate::testutil::recycle_bin_lock();
     let want = dir.to_string_lossy().to_lowercase();
     Ok(trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?
         .into_iter()
@@ -246,6 +257,8 @@ pub fn newest_recycled_from(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<O
 
 /// Put recycled items back where they were. Returns paths that could not be restored.
 pub fn restore(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    #[cfg(test)]
+    let _bin = crate::testutil::recycle_bin_lock();
     let items = trash::os_limited::list().map_err(|e| format!("读不了回收站：{e}"))?;
     let want: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
     // newest deletion first, one item per original path
@@ -270,6 +283,12 @@ pub fn restore(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             });
         }
     missing.retain(|p| !p.exists());
+    #[cfg(test)]
+    for p in paths {
+        if !missing.contains(p) {
+            crate::testutil::forget_recycled(p);
+        }
+    }
     Ok(missing)
 }
 
@@ -330,7 +349,7 @@ mod tests {
     }
 
     /// sandbox root with an old copy (`n` files of `len` bytes) on the "target volume"
-    fn old_copies(n: usize, len: usize) -> (tempfile::TempDir, Roots, PathBuf, Vec<PathBuf>) {
+    fn old_copies(n: usize, len: usize) -> (crate::testutil::TestDir, Roots, PathBuf, Vec<PathBuf>) {
         let dir = crate::testutil::tmp();
         let root = dir.path().join("sb");
         let dst = root.join("dst");
