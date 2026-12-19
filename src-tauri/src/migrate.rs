@@ -1320,7 +1320,7 @@ mod tests {
     use crate::sandbox;
     use std::sync::atomic::AtomicUsize;
 
-    fn setup() -> (tempfile::TempDir, Roots, PathBuf) {
+    fn setup() -> (crate::testutil::TestDir, Roots, PathBuf) {
         let dir = crate::testutil::tmp();
         let root = dir.path().join("sb");
         sandbox::generate(&root).unwrap();
@@ -1978,6 +1978,7 @@ mod tests {
     }
 
     fn crash_at_with_link(root: &Path, app: &Path, from: f64, to: f64, on_part: bool, link: bool) -> String {
+        crate::testutil::note_recycled(root);
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
             .args(["--ignored", "--exact", "migrate::tests::crash_child", "--nocapture", "--test-threads=1"])
@@ -2003,26 +2004,32 @@ mod tests {
             std::io::stdout().flush().unwrap();
             std::process::abort();
         };
-        if v[4] == "true" {
-            let around = j.dst.parent().unwrap().to_path_buf();
-            let jp = journal_path(&j.dst);
-            std::thread::spawn(move || loop {
-                // once the run is resumable: the journal is in place
-                let part = jp.exists().then_some(()).and_then(|_| jwalk::WalkDir::new(&around).skip_hidden(false).into_iter().flatten()
-                    .find(|e| { let n = e.file_name().to_string_lossy(); n.ends_with(".part") && n != "theirs.part" }));
-                if let Some(p) = part { abort(format!("while {} exists", p.path().display())); }
-                std::thread::sleep(Duration::from_micros(200));
-            });
-        }
+        let on_part = v[4] == "true";
+        let around = j.dst.parent().unwrap().to_path_buf();
+        let jp = journal_path(&j.dst);
         let res = run(&j, &r, &app, &Control::default(), &no_probes(), |e| {
-            if let Event::Progress(p) = e && p >= from && p < to { abort(format!("at {p:.2}")); }
+            if let Event::Progress(p) = e {
+                // Abort synchronously on the copy thread while a `.part` file is open and unplaced,
+                // avoiding any race between a background poller and `OwnTemp::place`.
+                if on_part
+                    && p > 0.0
+                    && p <= 90.0
+                    && jp.exists()
+                    && let Some(part) = parts_under(&around)
+                        .into_iter()
+                        .find(|p| p.file_name().is_some_and(|n| n != "theirs.part"))
+                {
+                    abort(format!("while {} exists (at {p:.2}%)", part.display()));
+                }
+                if p >= from && p < to { abort(format!("at {p:.2}")); }
+            }
         });
         panic!("finished without reaching the crash point: {res:?}");
     }
 
     /// The setup plus enough small files that the switch's content check reports progress (every
     /// 16 files) while it runs, so a crash can land in it.
-    fn crash_setup() -> (tempfile::TempDir, Roots, PathBuf, BTreeMap<String, String>) {
+    fn crash_setup() -> (crate::testutil::TestDir, Roots, PathBuf, BTreeMap<String, String>) {
         let (d, r, app) = setup();
         let j = job(&r);
         for n in 0..20u8 { fs::write(j.src.join("blobs").join(format!("extra{n}")), [n; 64]).unwrap(); }
