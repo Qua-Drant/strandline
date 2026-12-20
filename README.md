@@ -14,7 +14,7 @@
   <img alt="Tauri v2" src="https://img.shields.io/badge/Tauri-v2-24c8db">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-backend-b7410e">
   <img alt="React 19" src="https://img.shields.io/badge/React-19-61dafb">
-  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+  <a href="LICENSE"><img alt="MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-lightgrey"></a>
 </p>
 
 <p align="center"><b>简体中文</b> · <a href="README.en.md">English</a> · <a href="SECURITY.md">安全模型</a></p>
@@ -188,4 +188,4 @@ tools/                     端到端脚本、图标
 
 ## 许可证
 
-[MIT](LICENSE)
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE License）](LICENSE) 源码可见（source-available）许可协议发布。
